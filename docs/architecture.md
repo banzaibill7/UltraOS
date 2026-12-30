@@ -17,7 +17,10 @@ Este documento descreve a arquitetura proposta para o **UltraOS** no **GKD 350H 
 
 ### Estratégia oficial definida (v1.0)
 
-Seguir a **Abordagem A** em **Modo 1 — 100% microSD comum** (sem exigir microSD Express e **preservando integralmente o eMMC original**). O U-Boot já presente no eMMC (`boot_targets=mmc1 mmc0 ...`) carrega `boot.scr` do microSD; o `initrd` próprio do UltraOS monta explicitamente o cartão sem gravar nada em `/dev/mmcblk0`.
+Seguir a **Abordagem A** em **Modo 1 — 100% microSD comum** (sem exigir microSD Express e **preservando integralmente o eMMC original**). O U-Boot já presente no eMMC (`boot_targets=mmc1 mmc0 ...`) carrega `boot.scr` do microSD (`mmc 1:1`); a partir daí, o carregamento opera de forma híbrida e **estritamente somente-leitura** sobre a partição de boot do eMMC:
+
+- O `boot.scr` no microSD pode carregar `Image` e DTBs diretamente da `mmc 0:1` em modo **somente-leitura** (zero escritas no eMMC e sem redistribuir arquivos proprietários), iniciando `ultraos/initrd.uimg` do próprio microSD.
+- O `initrd` do UltraOS monta `rootfs.squashfs` do microSD como `/` (RO), monta `/dev/mmcblk0p1` **estritamente somente-leitura (`-o ro`)** para expor `SYSTEM` em `/stock` (acessando `bcmdhd.ko`, firmwares Wi-Fi/BT e `libmali` 64/32-bit *in-place*), **nunca monta `/dev/mmcblk0p2`** (`/storage` do stock), e utiliza exclusivamente o microSD para `/data`, ROMs, PICO-8, Ports e músicas.
 
 A pilha base usa **Buildroot (`br2-external`) + BusyBox + `initrd` próprio + rootfs SquashFS somente-leitura**, eliminando systemd e Wayland pesados para entregar boot rápido, baixo consumo de RAM e execução fluida em `1600×1440` (10:9). Uma transição para a **Abordagem B** (mainline) poderá ser avaliada no futuro sem reescrever o userland nem a interface.
 

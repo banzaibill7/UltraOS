@@ -24,7 +24,7 @@ Nota do perfil stock: `SLOW_CORES` costuma apontar para os núcleos `0-3` (A53) 
 ## 2. Armazenamento Interno (eMMC) e Expansão
 
 - **Controlador interno:** `/dev/mmcblk0` (`mmc0` / `2a330000.mmc`, `dwcmshc`).
-- **Capacidade:** anunciado comercialmente como **8 GB** em algumas lojas, porém unidades reais medidas possuem chip **`SPeMMC` de ~15.6 GB** soldado na placa.
+- **Capacidade e fabricante:** anunciado comercialmente como **8 GB** em algumas lojas, porém unidades reais possuem eMMC soldado de ~15.6 GB. **Nesta unidade medida:** fabricante **`Biwin`**, `30,539,776` setores de 512 B (~15.63 GB / 14.56 GiB). *(Outros lotes usam chip `SPeMMC` — os scripts do UltraOS nunca devem assumir um único fabricante.)*
 - **SPI flash:** **ausente** (sem `/proc/mtd`, sem barramento SPI de boot). Toda a cadeia de boot reside na área de usuário do eMMC.
 - **Partições de hardware (`mmcblk0boot0` / `mmcblk0boot1`):** existem (4 MB cada), porém o BootROM do RK3576 **carrega da área de usuário**. Não altere `boot0`/`boot1`.
 - **Slot externo:** microSD em `/dev/mmcblk1` (`mmc1` / `2a310000.mmc`, `dw-mshc`).
@@ -36,8 +36,19 @@ Nota do perfil stock: `SLOW_CORES` costuma apontar para os núcleos `0-3` (A53) 
 | MBR | setor `0` | — | Tabela de partições DOS/MBR |
 | `idbloader` (`RKNS`) | setor `64` | raw | DDR init + Rockchip vendor U-Boot SPL 2017.09 |
 | U-Boot FIT | `8 MiB` | raw | U-Boot + BL31 + OP-TEE |
-| `p1` (`/dev/mmcblk0p1`) | setor `32768` (16 MiB), ~3.0 GB | `vfat` | Montada RO em `/flash`: `boot.scr`, `Image` (Linux 6.1.118), DTBs e `SYSTEM` (squashfs ~2.2 GB) |
-| `p2` (`/dev/mmcblk0p2`) | restante até o fim (~11.6 GB em chip de 15.6 GB) | `ext4` | Montada RW em `/storage`: dados do usuário, configs, `/storage/.config/system.d/` |
+| `p1` (`/dev/mmcblk0p1`) | setor `32768` (16 MiB), `3,072,000` KiB (~2.93 GiB) | `vfat` | Montada RO em `/flash`: `boot.scr`, `Image`, DTBs e `SYSTEM` |
+| `p2` (`/dev/mmcblk0p2`) | restante até o fim, `12,181,504` KiB (~11.62 GiB) | `ext4` | Montada RW em `/storage`: dados do usuário, configs, `/storage/.config/system.d/` |
+
+### Arquivos confirmados em `/flash` (unidade verificada)
+
+| Arquivo | Tamanho (bytes) | Função |
+|---|---|---|
+| `Image` | `33.755.648` | Kernel Linux `6.1.118` aarch64 |
+| `SYSTEM` | `2.335.649.792` | Rootfs SquashFS stock |
+| `boot.scr` | `1.069` | Script de boot U-Boot stock |
+| `rk3576-gkd-atom.dtb` | `268.340` | DTB painel interno (`DSI-1`) |
+| `rk3576-gkd-atom-hdmi.dtb` | `265.889` | DTB saída micro-HDMI |
+| `rk3576-gkd-atom-usbdp.dtb` | `265.655` | DTB saída USB-C DisplayPort |
 
 ### Ordem de Boot Observada
 
@@ -101,7 +112,11 @@ Observações adicionais:
 
 - **Wi-Fi / Bluetooth:** Wi-Fi 5 dual-band (2.4/5 GHz) + Bluetooth 4.2, módulo Broadcom em SDIO (`mmc2` / `2a320000.mmc`), driver `bcmdhd` (referenciado também como `ap6611s-bluetooth`).
 - **USB:** controlador USB-C OTG (`usb@23000000`) com suporte a modo *device*/gadget (necessário para UMS e Maskrom).
-- **Bateria e carregamento:** 5000 mAh, carregamento rápido USB-C PD até 18 W gerenciado pelo carregador TI **BQ25892** (`bq25890-charger`, `/sys/class/power_supply/battery` e `tcpm-source-psy-*`).
+- **Bateria e carregamento:** 5000 mAh, carregamento rápido USB-C PD até 18 W gerenciado pelo carregador TI **BQ25892** (`bq25890-charger`, `/sys/class/power_supply/battery` e `tcpm-source-psy-2-004e`).
+- **Unidades reais do `sysfs` de energia (confirmadas na unidade — crítico para o daemon da Fase 4):**
+  - `/sys/class/power_supply/battery`: `TEMP` em **centésimos de °C** (ex.: `3114` = `31.14°C`), `VOLTAGE_NOW` em **mV** (ex.: `4187` = `4.187 V`), `CURRENT_NOW` em **mA** (**positivo** carregando).
+  - `/sys/class/power_supply/bq25890-charger` (TI `BQ25892`): `TEMP` em **décimos de °C** (ex.: `370` = `37.0°C`), `VOLTAGE_NOW` em **µV**, `CURRENT_NOW` em **µA** (**negativo** carregando).
+  - `/sys/class/power_supply/tcpm-source-psy-2-004e`: USB-C **`PD_PPS`** confirmado (negociando `12 V / 3 A`).
 - **Sensores térmicos:** zonas `soc`, `bigcore`, `little-core`, `ddr`, `npu`, `gpu`, `charger`, `battery`.
 - **Suspensão (*deep sleep*):** `/sys/power/mem_sleep` = `s2idle [deep]`. Entra e acorda de forma limpa com Power ou RTC (`hym8563@51`).
 - ***Quirks* conhecidos de energia:**
@@ -110,7 +125,10 @@ Observações adicionais:
 
 ## 7. Sistema Original (Stock)
 
-- **Identidade medida:** `ROCKNIX` (`20260613`, commit `c8ed06c7`), kernel `Linux 6.1.118 aarch64` (compilado em Jul 2026), `glibc 2.40`, BusyBox `1.36.1`.
+- **Identidade confirmada na unidade:** `ROCKNIX` `20260613` (`BUILD_ID=c8ed06c7e9222f739308219f4678010f250100c5`), `HW_DEVICE="RK3399"`, `HW_CPU="Rockchip RK3576S"`.
+- **Kernel e firmware de boot:** `Linux RK3576S 6.1.118 #1 SMP Fri Jul 17 16:44:05 HKT 2026 aarch64 GNU/Linux`, `androidboot.fwver=ddr-v1.12-ef40306b8f,bl31-v1.20,bl32-v1.06,uboot-07/17/2026`.
+- **Device Tree:** `GameKiddy GKD ATOM` (`GameKiddy,gkd-atom`, `rockchip,rk3576`).
+- **Módulos de kernel ativos confirmados (`lsmod`):** `bcmdhd`, `ntfs3`, `ntfs`.
 - **Pilha gráfica/áudio:** Sway/Wayland + PipeWire 1.2.6 / WirePlumber + EmulationStation + RetroArch.
 - **Serviços úteis para desenvolvimento:** `sshd` (root) e compartilhamento Samba via Wi-Fi.
 - **Armadilha de caminho:** sem cartão microSD inserido, `/storage/games-external` é uma pasta comum no eMMC — qualquer escrita lá cai na memória interna.
@@ -120,6 +138,6 @@ Observações adicionais:
 Estes componentes **não** são armazenados no repositório do UltraOS; quando reutilizados (Abordagem A), devem ser lidos diretamente do sistema stock do próprio aparelho:
 
 - **Kernel e DTBs:** `Image` (`6.1.118`), `rk3576-gkd-atom{,-hdmi,-usbdp}.dtb` e árvore de módulos `/usr/lib/modules/6.1.118/` (em especial `bcmdhd.ko`).
-- **GPU Arm Mali Bifrost G52 (64-bit e 32-bit):** `libmali.so.1.9.0`, `libmali-hook.so.1.9.0`, `libmali-vulkan-g52.so`, `mali.json` e wrappers (`libEGL`, `libGLESv1_CM`, `libGLESv2`, `libgbm`, `libwayland-egl`).
+- **GPU Arm Mali Bifrost G52 (64-bit e 32-bit, confirmados na unidade):** `/usr/lib/libmali-bifrost-g52-g24p0-wayland-gbm.so`, `libmali-hook.so.1.9.0`, `libmali-vulkan-g52.so` e wrappers em `/usr/lib/mali/` (`libEGL`, `libGLESv1_CM`, `libGLESv2`, `libMaliOpenCL`, `libgbm`, `libwayland-egl`), além dos equivalentes 32-bit em `/usr/lib32/`.
 - **Firmware Broadcom Wi-Fi/BT:** `/usr/lib/firmware/fw_bcm4345*.bin`, `nvram_ap625*.txt`, `BCM4345C*.hcd`.
 - **Loader USB para Maskrom:** construído localmente a partir do `rkbin` oficial da Rockchip (`rk3576_ddr_*` + `rk3576_usbplug_*`).

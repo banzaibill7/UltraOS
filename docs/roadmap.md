@@ -4,17 +4,21 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 0 — Reconhecimento, Backup e Rede de Segurança
+## Fase 0 — Reconhecimento, Backup e Rede de Segurança *(em andamento)*
 
 **Objetivo:** confirmar as especificações exatas da sua unidade física e garantir recuperação total antes de qualquer experimento.
 
-- **Entregáveis:**
-  - Saída completa do script [`tools/recon/device-recon.sh`](../tools/recon/device-recon.sh) coletada via SSH (salva localmente como `recon-gkd350h-ultra.txt`, ignorada pelo Git).
+- **Concluído na unidade real:**
+  - Recon inicial coletado via SSH confirmando `ROCKNIX 20260613` (`BUILD_ID=c8ed06c7`), kernel `6.1.118`, DT `GameKiddy GKD ATOM`, eMMC **`Biwin` ~15.63 GB**, tela `DSI-1` `1440×1600`, DAC `ES9018K2M`, `libmali` 64/32-bit, `bcmdhd`, `deep sleep` e `BQ25892` com `PD_PPS` ([`docs/hardware-gkd350h-ultra.md`](hardware-gkd350h-ultra.md)).
+- **Próximos passos imediatos:**
+  - Inspecionar o texto de `/flash/boot.scr` (endereços exatos de carga do U-Boot) e confirmar `backlight`, `cpufreq`, zonas térmicas e firmwares Broadcom.
+  - Confirmar um cartão **microSD comum reserva** para os primeiros boots do UltraOS (o cartão de 128 GB atual está 96% cheio).
+- **Entregáveis de segurança (obrigatórios antes de qualquer escrita futura no eMMC):**
   - Backup integral e compactado de `/dev/mmcblk0` (`mmcblk0.img.zst`) com hash MD5/SHA-256 conferido após releitura (e segunda cópia fora do aparelho).
   - Confirmação do cabo **USB-A para USB-C** funcionando no modo **Menu + Home** (UMS).
   - Loader USB específico do **RK3576** gerado localmente via `rkbin` e modo **Volume Down** (Maskrom) validado em leitura.
   - Cartão microSD de resgate pronto e testado em boot real.
-- **Critério de conclusão:** hardware documentado com dados reais da unidade + capacidade comprovada de restaurar o aparelho ao estado de fábrica.
+- **Critério de conclusão:** `boot.scr` inspecionado, microSD reserva pronto e hardware documentado com dados reais da unidade (mais backups validados caso se avance além do Modo 1).
 
 ---
 
