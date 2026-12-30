@@ -1,0 +1,34 @@
+# Artefatos de build
+out/
+/build/
+dl/
+buildroot/dl/
+buildroot/output/
+*.img
+*.img.zst
+*.img.xz
+*.squashfs
+*.uimg
+boot.scr
+*.dtb
+*.dtbo
+*.o
+*.a
+*.so
+*.so.*
+*.bin
+
+# Dumps, backups do eMMC e relatórios locais de hardware.
+# NUNCA versione binários proprietários (Mali, Wi-Fi/BT, kernel/DTB stock,
+# rkbin/USB loaders) ou backups completos da memória interna neste repositório.
+stock-dump/
+backup/
+recon-*.txt
+recon-*.log
+
+# Arquivos temporários de sistema operacional e editores
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

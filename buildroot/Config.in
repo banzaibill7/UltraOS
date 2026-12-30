@@ -1,0 +1,6 @@
+menu "UltraOS packages"
+
+# Adicione aqui os `source "$BR2_EXTERNAL_ULTRAOS_PATH/package/<pkg>/Config.in"`
+# conforme os pacotes customizados forem criados a partir da Fase 2.
+
+endmenu
