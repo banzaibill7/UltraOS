@@ -50,12 +50,18 @@ Nota do perfil stock: `SLOW_CORES` costuma apontar para os núcleos `0-3` (A53) 
 | `rk3576-gkd-atom-hdmi.dtb` | `265.889` | DTB saída micro-HDMI |
 | `rk3576-gkd-atom-usbdp.dtb` | `265.655` | DTB saída USB-C DisplayPort |
 
-### Ordem de Boot Observada
+### Ordem de Boot Observada e `boot.scr` Stock
 
 - No U-Boot gravado no eMMC: `boot_targets=mmc1 mmc0 mtd2 mtd1 mtd0 usb0 pxe dhcp` e `bootdelay=0`.
+- Variáveis fornecidas pelo U-Boot: `${devtype}`, `${devnum}`, `${distro_bootpart}`, `${kernel_addr_r}`, `${fdt_addr_r}`, `${ramdisk_addr_r}`, `${pxefile_addr_r}`.
+- Lógica real do `/flash/boot.scr` (confirmada na unidade):
+  - `hdmi_detect = "1"` → `rk3576-gkd-atom-hdmi.dtb` (`fbcon=rotate:0`).
+  - `hdmi_detect = "2"` → `rk3576-gkd-atom-usbdp.dtb` (`fbcon=rotate:0`).
+  - senão → `rk3576-gkd-atom.dtb` (`fbcon=rotate:3`, painel interno `1440×1600` rotacionado 270°).
+- **Restrição crítica do U-Boot 2017.09:** apenas **1 condição por `if`** e **ZERO apóstrofos (`'`) fora de linhas de comentário `#`** (um único apóstrofo em `echo` trava o U-Boot no logo).
 - Na prática, o U-Boot do eMMC procura **`boot.scr` no microSD antes do eMMC**.
-- Porém, o BootROM/SPL **não** executa um U-Boot alternativo gravado apenas no cartão microSD quando o bootloader do eMMC está ausente ou corrompido — em testes práticos, apenas o bootloader do eMMC iniciou o aparelho.
-- **Atenção sobre `mmcblk`:** no kernel stock, os aliases do Device Tree fixam `mmc0` = eMMC e `mmc1` = microSD. Além disso, o initramfs embutido no `Image` stock monta `/dev/mmcblk0p1` e `p2` **pelo nome fixo**, ignorando de qual mídia o U-Boot carregou o script. Para bootar o stock a partir do SD, é necessário trocar os aliases `mmc0`/`mmc1` no DTB; para o UltraOS, recomenda-se usar `initrd` próprio que identifica explicitamente a partição raiz.
+- Porém, o BootROM/SPL **não** executa um U-Boot alternativo gravado apenas no cartão microSD quando o bootloader do eMMC está ausente ou corrompido — apenas o bootloader do eMMC inicia o aparelho.
+- **Atenção sobre `mmcblk`:** no kernel stock, os aliases do Device Tree fixam `mmc0` = eMMC e `mmc1` = microSD. O initramfs embutido no `Image` stock monta `/dev/mmcblk0p1` e `p2` pelo nome fixo; por isso o UltraOS usa `initrd` próprio (`rdinit=/ultraos/init`) identificando explicitamente `ultraos.disk=mmcblkN`.
 
 ## 3. Tela e Saídas de Vídeo
 
@@ -63,10 +69,10 @@ Nota do perfil stock: `SLOW_CORES` costuma apontar para os núcleos `0-3` (A53) 
 |---|---|
 | **Painel interno** | 3.5" IPS laminada (`DSI-1`), vidro temperado |
 | **Resolução física** | **1440×1600** (retrato nativo) |
-| **Orientação lógica** | Rotação de **270°** → **1600×1440** (proporção **10:9**, 615 PPI) |
+| **Orientação lógica** | Rotação de **270°** → **1600×1440** (proporção **10:9**, 615 PPI). Pixel lógico `(x, y)` mapeia para nativo `(y, H_native - 1 - x)`. |
 | **Touchscreen** | **Não possui** (toda a navegação deve ser feita por botões) |
-| **Taxa de atualização** | Nominal **60 Hz**; o padrão de fábrica roda a ~**59.11 Hz** salvo ajuste no DTB via `fdt set` |
-| **Backlight** | `/sys/class/backlight/backlight` (`max_brightness=255`, `bl_power`) |
+| **Taxa de atualização** | Padrão de fábrica ~**59.11 Hz**; **60.01 Hz** em RAM via `fdt set /dsi@27d80000/panel@0/display-timings/timing0 clock-frequency <169715000>` e `hfront-porch <124>` |
+| **Backlight** | `/sys/class/backlight/backlight` (`max_brightness=255`, valor medido `191`, `bl_power`) |
 | **Saídas externas** | micro-HDMI (topo) e suporte a USB-C DP (`DP-1` / DTBs dedicados) |
 | **DTBs stock** | `rk3576-gkd-atom.dtb`, `rk3576-gkd-atom-hdmi.dtb`, `rk3576-gkd-atom-usbdp.dtb` |
 
@@ -117,7 +123,12 @@ Observações adicionais:
   - `/sys/class/power_supply/battery`: `TEMP` em **centésimos de °C** (ex.: `3114` = `31.14°C`), `VOLTAGE_NOW` em **mV** (ex.: `4187` = `4.187 V`), `CURRENT_NOW` em **mA** (**positivo** carregando).
   - `/sys/class/power_supply/bq25890-charger` (TI `BQ25892`): `TEMP` em **décimos de °C** (ex.: `370` = `37.0°C`), `VOLTAGE_NOW` em **µV**, `CURRENT_NOW` em **µA** (**negativo** carregando).
   - `/sys/class/power_supply/tcpm-source-psy-2-004e`: USB-C **`PD_PPS`** confirmado (negociando `12 V / 3 A`).
-- **Sensores térmicos:** zonas `soc`, `bigcore`, `little-core`, `ddr`, `npu`, `gpu`, `charger`, `battery`.
+- **CPUFreq confirmado na unidade:** `policy0` (`0..3`, `408000`–`2016000` kHz) e `policy4` (`4..7`, `408000`–`2208000` kHz).
+- **Sensores térmicos (`thermal_zone0..7`) e *quirk* crítico:**
+  - `thermal_zone0` (`soc-thermal`): miligraus °C (ex.: `49923` → **`49.9°C`**). **Usar `thermal_zone0` no visor OLED!**
+  - `thermal_zone1..5` (`bigcore`, `little-core`, `ddr`, `npu`, `gpu`): miligraus °C (`49000`–`54538`).
+  - `thermal_zone6` (`bq25890-charger`): `37000` (`37.0°C`).
+  - `thermal_zone7` (`battery`): **`314100`** (escala **10× maior** por causa dos centésimos de °C em `battery/TEMP` — **NÃO** usar como temperatura padrão!).
 - **Suspensão (*deep sleep*):** `/sys/power/mem_sleep` = `s2idle [deep]`. Entra e acorda de forma limpa com Power ou RTC (`hym8563@51`).
 - ***Quirks* conhecidos de energia:**
   1. **Falso `KEY_POWER` ao acordar:** todo *resume* (inclusive alarme do RTC) emite um par `KEY_POWER` down/up em `event0`. O daemon de energia do UltraOS precisa aplicar um *cooldown* pós-wake para não dormir novamente logo após acordar.
@@ -128,7 +139,7 @@ Observações adicionais:
 - **Identidade confirmada na unidade:** `ROCKNIX` `20260613` (`BUILD_ID=c8ed06c7e9222f739308219f4678010f250100c5`), `HW_DEVICE="RK3399"`, `HW_CPU="Rockchip RK3576S"`.
 - **Kernel e firmware de boot:** `Linux RK3576S 6.1.118 #1 SMP Fri Jul 17 16:44:05 HKT 2026 aarch64 GNU/Linux`, `androidboot.fwver=ddr-v1.12-ef40306b8f,bl31-v1.20,bl32-v1.06,uboot-07/17/2026`.
 - **Device Tree:** `GameKiddy GKD ATOM` (`GameKiddy,gkd-atom`, `rockchip,rk3576`).
-- **Módulos de kernel ativos confirmados (`lsmod`):** `bcmdhd`, `ntfs3`, `ntfs`.
+- **Módulos de kernel no `SYSTEM`:** `/stock/usr/lib/kernel-overlays/base/lib/modules/6.1.118/` (ativos no stock via `lsmod`: `bcmdhd`, `ntfs3`, `ntfs`); firmwares em `/stock/usr/lib/firmware/`.
 - **Pilha gráfica/áudio:** Sway/Wayland + PipeWire 1.2.6 / WirePlumber + EmulationStation + RetroArch.
 - **Serviços úteis para desenvolvimento:** `sshd` (root) e compartilhamento Samba via Wi-Fi.
 - **Armadilha de caminho:** sem cartão microSD inserido, `/storage/games-external` é uma pasta comum no eMMC — qualquer escrita lá cai na memória interna.
@@ -137,7 +148,7 @@ Observações adicionais:
 
 Estes componentes **não** são armazenados no repositório do UltraOS; quando reutilizados (Abordagem A), devem ser lidos diretamente do sistema stock do próprio aparelho:
 
-- **Kernel e DTBs:** `Image` (`6.1.118`), `rk3576-gkd-atom{,-hdmi,-usbdp}.dtb` e árvore de módulos `/usr/lib/modules/6.1.118/` (em especial `bcmdhd.ko`).
+- **Kernel e DTBs:** `Image` (`6.1.118`), `rk3576-gkd-atom{,-hdmi,-usbdp}.dtb` e árvore de módulos `/usr/lib/kernel-overlays/base/lib/modules/6.1.118/` (em especial `bcmdhd.ko`).
 - **GPU Arm Mali Bifrost G52 (64-bit e 32-bit, confirmados na unidade):** `/usr/lib/libmali-bifrost-g52-g24p0-wayland-gbm.so`, `libmali-hook.so.1.9.0`, `libmali-vulkan-g52.so` e wrappers em `/usr/lib/mali/` (`libEGL`, `libGLESv1_CM`, `libGLESv2`, `libMaliOpenCL`, `libgbm`, `libwayland-egl`), além dos equivalentes 32-bit em `/usr/lib32/`.
 - **Firmware Broadcom Wi-Fi/BT:** `/usr/lib/firmware/fw_bcm4345*.bin`, `nvram_ap625*.txt`, `BCM4345C*.hcd`.
 - **Loader USB para Maskrom:** construído localmente a partir do `rkbin` oficial da Rockchip (`rk3576_ddr_*` + `rk3576_usbplug_*`).

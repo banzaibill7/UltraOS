@@ -4,21 +4,20 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 0 — Reconhecimento, Backup e Rede de Segurança *(em andamento)*
+## Fase 0 — Reconhecimento, Backup e Rede de Segurança *(Concluída para Modo 1 — 100% microSD)*
 
 **Objetivo:** confirmar as especificações exatas da sua unidade física e garantir recuperação total antes de qualquer experimento.
 
 - **Concluído na unidade real:**
   - Recon inicial coletado via SSH confirmando `ROCKNIX 20260613` (`BUILD_ID=c8ed06c7`), kernel `6.1.118`, DT `GameKiddy GKD ATOM`, eMMC **`Biwin` ~15.63 GB**, tela `DSI-1` `1440×1600`, DAC `ES9018K2M`, `libmali` 64/32-bit, `bcmdhd`, `deep sleep` e `BQ25892` com `PD_PPS` ([`docs/hardware-gkd350h-ultra.md`](hardware-gkd350h-ultra.md)).
-- **Próximos passos imediatos:**
-  - Inspecionar o texto de `/flash/boot.scr` (endereços exatos de carga do U-Boot) e confirmar `backlight`, `cpufreq`, zonas térmicas e firmwares Broadcom.
-  - Confirmar um cartão **microSD comum reserva** para os primeiros boots do UltraOS (o cartão de 128 GB atual está 96% cheio).
-- **Entregáveis de segurança (obrigatórios antes de qualquer escrita futura no eMMC):**
+  - `/flash/boot.scr` inspecionado (`hdmi_detect`, restrição de apóstrofos do U-Boot 2017.09 e `fdt set` de `60.01 Hz`), `backlight` (`max=255`, `191`), `cpufreq` (`policy0`/`policy4`) e *quirk* de `thermal_zone7` vs `thermal_zone0` documentados.
+  - Cartão microSD comum de 128 GB (Mechdiy) confirmado disponível para particionamento `p1 FAT32` (~1 GB) + `p2 exFAT` (~118 GB).
+- **Entregáveis de segurança (obrigatórios apenas caso algum dia se escreva no eMMC):**
   - Backup integral e compactado de `/dev/mmcblk0` (`mmcblk0.img.zst`) com hash MD5/SHA-256 conferido após releitura (e segunda cópia fora do aparelho).
   - Confirmação do cabo **USB-A para USB-C** funcionando no modo **Menu + Home** (UMS).
   - Loader USB específico do **RK3576** gerado localmente via `rkbin` e modo **Volume Down** (Maskrom) validado em leitura.
   - Cartão microSD de resgate pronto e testado em boot real.
-- **Critério de conclusão:** `boot.scr` inspecionado, microSD reserva pronto e hardware documentado com dados reais da unidade (mais backups validados caso se avance além do Modo 1).
+- **Critério de conclusão:** hardware e `boot.scr` verificados na unidade real para boot Modo 1 (100% microSD) ✅.
 
 ---
 
@@ -33,21 +32,22 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
   - Fora da v1.0: **PS2, GameCube e Wii** (update extra pós-v1.0).
   - Direção visual oficial aprovada: **Tactile Anodized Hi-Fi** (`ultraos_xmb_tactile`) — interface **XMB** industrial em `1600×1440` (10:9) com **2 ondas assíncronas estilo PSP coloridas e limpas** (`#4adede` + `#ff9f43`→`#9b6bff`) em GLES 2.0 e **SFX estilo PS5**.
   - Base técnica: **Abordagem A** (Buildroot `br2-external` + kernel BSP stock `6.1.118`).
-- **Pendências técnicas para Fase 2/5:**
-  - Definição final da linguagem da UI/daemons (`C/C++ + SDL2 + GLES 2.0` vs alternativa) e configuração inicial em `buildroot/configs/`.
+- **Pendências técnicas para Fase 2B/5:**
+  - Definição final da linguagem da UI completa/daemons (`C/C++ + SDL2 + GLES 2.0` vs alternativa) — o bring-up inicial `a0.1` usa C nativo puro sobre `/dev/fb0` e `evdev`.
 - **Critério de conclusão:** escopo e direção visual aprovados em `a0.1` ✅.
 
 ---
 
-## Fase 2 — Ambiente de Build Reprodutível
+## Fase 2 / 3A — Cadeia de Boot 100% microSD, Build e Bring-up `a0.1` *(em andamento)*
 
-**Objetivo:** montar o pipeline de compilação cruzada `aarch64` reprodutível (preferencialmente em container Docker/Linux).
+**Objetivo:** montar o pipeline de compilação cruzada `aarch64` reprodutível e gerar o pacote inicial de boot **Modo 1** com interface **Tactile Anodized Hi-Fi** e testador de botões.
 
 - **Entregáveis:**
-  - `Dockerfile` / scripts em `tools/build/` com Buildroot fixado em versão específica, `u-boot-tools` (`mkimage`), `squashfs-tools`, `dtc`, `zstd` e toolchain `aarch64` glibc compatível (≥ 2.40 para compatibilidade com libs stock/ports).
-  - `defconfig` inicial em `buildroot/configs/` usando a árvore `br2-external` `ULTRAOS`.
-  - Geração de `rootfs.squashfs` mínimo contendo BusyBox, shell, utilitários de disco/rede e acesso SSH.
-- **Critério de conclusão:** build limpo do zero gerando `initrd.uimg` e `rootfs.squashfs` sem incluir nenhum binário proprietário no Git.
+  - `boot/boot.cmd` real + `tools/build/mkboot.py` (validação de apóstrofos e CRC32) gerando `boot.scr` e `initrd.uimg`.
+  - `boot/initrd/init` montando `mmcblk0p1` estritamente RO (`/stock`) sem jamais montar `mmcblk0p2`, com *fallback* seguro para o stock.
+  - Overlay mínimo (`rootfs/overlay/`) e binário nativo C `src/ui/ultraos-bringup.c` (2 ondas PSP, leitura OLED de `thermal_zone0`, bateria, prova de 0 escritas no eMMC, testador `evdev` e atalhos de brilho/reboot/poweroff).
+  - `tools/build/Dockerfile`, `tools/build/build-bringup.sh` e `buildroot/configs/ultraos_gkd350h_ultra_defconfig`.
+- **Critério de conclusão:** `make build-boot` e `make test-bringup-host` aprovados + pacote `out/sd-p1/` pronto para gravação no microSD.
 
 ---
 

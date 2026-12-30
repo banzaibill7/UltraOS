@@ -1,0 +1,4 @@
+::sysinit:/etc/init.d/rcS
+::respawn:/usr/bin/ultraos-bringup
+::shutdown:/etc/init.d/rcK
+ttyFIQ0::respawn:-/bin/sh

@@ -1,63 +1,82 @@
-# ==============================================================================
-# UltraOS — Template de Script de Boot U-Boot (GKD 350H Ultra / RK3576S)
-# ==============================================================================
-# TODO / TEMPLATE: NÃO COMPILAR NEM GRAVAR NO APARELHO ANTES DA FASE 0!
-# Os endereços de memória, índice do controlador MMC (mmc 0 vs mmc 1), nomes
-# exatos de DTB, propriedade de timing de 60 Hz e comando de fallback precisam
-# ser confirmados na sua unidade física via recon e testados 100% no microSD.
+# UltraOS a0.1 - Boot Script U-Boot (Modo 1: 100% microSD, eMMC somente-leitura)
+# Compilar com: python3 tools/build/mkboot.py script boot/boot.cmd out/boot.scr
 #
-# Compilação futura (referência):
-#   mkimage -C none -A arm64 -T script -d boot/boot.cmd out/boot.scr
-# ==============================================================================
+# Regras do shell hush do U-Boot 2017.09:
+#   - Apenas 1 condicao por bloco if
+#   - ZERO apostrofos fora de linhas iniciadas com #
 
-echo "=== UltraOS boot.cmd (template) ==="
+setenv bdev "${devtype} ${devnum}:${distro_bootpart}"
 
-# TODO: Confirmar endereços seguros de carga no U-Boot do RK3576S (ex.: lidos de
-# printenv / boot.scr stock durante a Fase 0).
-setenv ultraos_kernel_addr  "${kernel_addr_r}"
-setenv ultraos_fdt_addr     "${fdt_addr_r}"
-setenv ultraos_ramdisk_addr "${ramdisk_addr_r}"
-
-# TODO: Selecionar dispositivo/partição de boot automaticamente (SD = mmc1 em
-# boot_targets no U-Boot stock; confirmar mapeamento real em runtime).
-setenv ultraos_dev   "1:1"
-setenv ultraos_prefix "/ultraos"
-
-# Seleção de DTB conforme saída de vídeo escolhida no U-Boot (ex.: hdmi_detect)
-# Valores típicos no stock ROCKNIX: rk3576-gkd-atom{,-hdmi,-usbdp}.dtb
-setenv ultraos_dtb "rk3576-gkd-atom.dtb"
-if test "${hdmi_detect}" = "hdmi"; then
-    setenv ultraos_dtb "rk3576-gkd-atom-hdmi.dtb"
-elif test "${hdmi_detect}" = "usbdp"; then
-    setenv ultraos_dtb "rk3576-gkd-atom-usbdp.dtb"
+setenv rotate 0
+setenv panel 0
+if test "${hdmi_detect}" = "1"; then
+	setenv dtb rk3576-gkd-atom-hdmi.dtb
+elif test "${hdmi_detect}" = "2"; then
+	setenv dtb rk3576-gkd-atom-usbdp.dtb
+else
+	setenv dtb rk3576-gkd-atom.dtb
+	setenv rotate 3
+	setenv panel 1
 fi
 
-# Parâmetros de kernel (TODO: validar console e flags com o recon da unidade)
-setenv bootargs "rdinit=/ultraos/init ultraos.disk=mmcblk1 quiet console=ttyFIQ0 consoleblank=0 fbcon=rotate:3"
-
-# Tenta carregar kernel, DTB e initrd do UltraOS
-if load mmc ${ultraos_dev} ${ultraos_kernel_addr} /Image; then
-    if load mmc ${ultraos_dev} ${ultraos_fdt_addr} /${ultraos_dtb}; then
-        fdt addr ${ultraos_fdt_addr}
-        fdt resize 8192
-
-        # TODO (Fase 3): opcionalmente ajustar timing do painel DSI-1 de ~59.11 Hz
-        # para 60 Hz exatos via `fdt set <caminho-do-no-timing> clock-frequency ...`
-        # após inspecionar o DTB real da sua unidade com dtc.
-
-        if load mmc ${ultraos_dev} ${ultraos_ramdisk_addr} ${ultraos_prefix}/initrd.uimg; then
-            echo "Iniciando UltraOS..."
-            booti ${ultraos_kernel_addr} ${ultraos_ramdisk_addr} ${ultraos_fdt_addr}
-        fi
-    fi
+# Carrega Image e DTB tentando primeiro o cartao microSD (${bdev}) e caindo para
+# leitura RO da particao /flash do eMMC (mmc 0:1). Nada e escrito no eMMC.
+setenv have_kernel 0
+if load ${bdev} ${kernel_addr_r} Image; then
+	setenv have_kernel 1
+fi
+if test "${have_kernel}" = "0"; then
+	if load mmc 0:1 ${kernel_addr_r} Image; then
+		setenv have_kernel 1
+	fi
 fi
 
-# Fallback seguro para o boot.scr original (Modo 2 - coexistência no eMMC)
-echo "Falha ao carregar UltraOS — tentando fallback para boot.scr.stock..."
-if test -e mmc 0:1 /boot.scr.stock; then
-    if load mmc 0:1 ${scriptaddr} /boot.scr.stock; then
-        source ${scriptaddr}
-    fi
+setenv have_dtb 0
+if load ${bdev} ${fdt_addr_r} ${dtb}; then
+	setenv have_dtb 1
+fi
+if test "${have_dtb}" = "0"; then
+	if load mmc 0:1 ${fdt_addr_r} ${dtb}; then
+		setenv have_dtb 1
+	fi
 fi
 
-echo "ERRO: Nenhum sistema bootavel encontrado."
+setenv have_initrd 0
+if load ${bdev} ${ramdisk_addr_r} ultraos/initrd.uimg; then
+	setenv have_initrd 1
+fi
+
+setenv loaded 0
+if test "${have_kernel}" = "1"; then
+	if test "${have_dtb}" = "1"; then
+		if test "${have_initrd}" = "1"; then
+			setenv loaded 1
+		fi
+	fi
+fi
+
+if test "${loaded}" = "1"; then
+	fdt addr ${fdt_addr_r}
+	fdt resize 8192
+	# Evita espera de deteccao de carregador no USB2 PHY durante o boot
+	fdt set /syscon@2602e000/usb2-phy@0/otg-port rockchip,vbus-always-on
+fi
+
+# Ajusta timing do painel interno DSI-1 em RAM para 60.01 Hz (padrao: 59.11 Hz)
+if test "${loaded}" = "1"; then
+	if test "${panel}" = "1"; then
+		fdt set /dsi@27d80000/panel@0/display-timings/timing0 clock-frequency <169715000>
+		fdt set /dsi@27d80000/panel@0/display-timings/timing0 hfront-porch <124>
+	fi
+fi
+
+if test "${loaded}" = "1"; then
+	setenv bootargs "fbcon=rotate:${rotate} console=/dev/ttyFIQ0 quiet loglevel=1 consoleblank=0 vt.global_cursor_default=0 rdinit=/ultraos/init initcall_blacklist=raid6_select_algo rcupdate.rcu_expedited=1 ultraos.disk=mmcblk${devnum}"
+	booti ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}
+fi
+
+# Fallback seguro para o boot.scr stock do eMMC se algo nao carregar
+echo "UltraOS: falha ao carregar arquivos de boot, iniciando ROCKNIX stock"
+if load mmc 0:1 ${pxefile_addr_r} boot.scr; then
+	source ${pxefile_addr_r}
+fi

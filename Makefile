@@ -1,16 +1,19 @@
-.PHONY: help check-env lint-scripts clean
+.PHONY: help check-env lint-scripts build-boot test-bringup-host build-bringup clean
 
 VERSION := $(strip $(shell cat VERSION))
-REQUIRED_TOOLS := git make gcc aarch64-linux-gnu-gcc mkimage mksquashfs dtc docker python3 zstd ssh
+REQUIRED_TOOLS := git make gcc aarch64-linux-gnu-gcc mkimage mksquashfs dtc docker python3 zstd ssh cpio
 
 help:
 	@echo "UltraOS $(VERSION) - GKD 350H Ultra (Rockchip RK3576S)"
 	@echo ""
 	@echo "Alvos disponíveis:"
-	@echo "  make help          Exibe esta ajuda (padrão)"
-	@echo "  make check-env     Diagnostica ferramentas instaladas no host"
-	@echo "  make lint-scripts  Valida sintaxe POSIX (sh -n) dos scripts em tools/"
-	@echo "  make clean         Remove o diretório de saída out/"
+	@echo "  make help               Exibe esta ajuda (padrão)"
+	@echo "  make check-env          Diagnostica ferramentas instaladas no host"
+	@echo "  make lint-scripts       Valida sintaxe POSIX (sh -n) dos scripts shell"
+	@echo "  make build-boot         Gera e verifica out/boot.scr via mkboot.py"
+	@echo "  make test-bringup-host  Compila ultraos-bringup no host e gera preview PPM"
+	@echo "  make build-bringup      Empacota out/sd-p1/ (aarch64 estático + initrd + squashfs)"
+	@echo "  make clean              Remove o diretório de saída out/"
 
 check-env:
 	@echo "Verificando ferramentas do ambiente de build..."
@@ -24,16 +27,26 @@ check-env:
 	@echo "Diagnóstico concluído (código de saída 0)."
 
 lint-scripts:
-	@echo "Validando sintaxe POSIX dos scripts em tools/..."
-	@found=0; \
-	for f in $$(find tools -type f -name '*.sh' | sort); do \
-		found=1; \
-		printf "  [sh -n] %s ... " "$$f"; \
-		sh -n "$$f" && echo "OK"; \
-	done; \
-	if [ "$$found" -eq 0 ]; then \
-		echo "Nenhum script .sh encontrado em tools/."; \
-	fi
+	@echo "Validando sintaxe POSIX dos scripts shell..."
+	@for f in $$(find tools -type f -name '*.sh' | sort) boot/initrd/init rootfs/overlay/etc/init.d/rcS rootfs/overlay/etc/init.d/rcK; do \
+		if [ -f "$$f" ]; then \
+			printf "  [sh -n] %s ... " "$$f"; \
+			sh -n "$$f" && echo "OK"; \
+		fi; \
+	done
+
+build-boot:
+	@mkdir -p out
+	@python3 tools/build/mkboot.py script boot/boot.cmd out/boot.scr --name "UltraOS $(VERSION) boot"
+	@python3 tools/build/mkboot.py verify out/boot.scr
+
+test-bringup-host:
+	@mkdir -p out
+	@gcc -O2 -Wall -Wextra -Werror src/ui/ultraos-bringup.c -o out/ultraos-bringup-host -lm
+	@./out/ultraos-bringup-host --test-render out/bringup-preview.ppm
+
+build-bringup:
+	@sh tools/build/build-bringup.sh
 
 clean:
 	@rm -rf out/

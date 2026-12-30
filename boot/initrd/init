@@ -1,0 +1,83 @@
+#!/ultraos/busybox sh
+# UltraOS a0.1 - Early init (Modo 1: 100% microSD, eMMC somente-leitura)
+#
+# O kernel stock (Image) descompacta seu initramfs interno e depois este por
+# cima. Como boot.cmd passa rdinit=/ultraos/init, o /init original do stock
+# permanece intacto para fallback seguro em caso de erro.
+#
+# GARANTIA: /dev/mmcblk0p2 (/storage do stock) NUNCA e montada aqui.
+# /dev/mmcblk0p1 (/flash) e seu SYSTEM sao montados estritamente RO (-o ro).
+
+bb=/ultraos/busybox
+
+log() {
+	echo "ultraos-init: $*" > /dev/kmsg
+}
+
+$bb mkdir -p /proc /sys /dev /sdboot /emmcflash /newroot
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sys /sys
+$bb mount -t devtmpfs dev /dev 2>/dev/null
+
+fallback() {
+	log "$1; retornando ao ROCKNIX stock"
+	$bb umount /newroot/stock /newroot /emmcflash /sdboot 2>/dev/null
+	$bb umount /dev /sys /proc 2>/dev/null
+	exec /init
+}
+
+# Detecta qual disco mmcblk carregou o UltraOS (padrao: mmcblk1 = microSD)
+disk=""
+for arg in $($bb cat /proc/cmdline); do
+	case "$arg" in
+	ultraos.disk=mmcblk[0-9]) disk="${arg#ultraos.disk=}" ;;
+	esac
+done
+[ -n "$disk" ] || disk="mmcblk1"
+
+# Aguarda ate 5 s pelos nos de bloco do microSD e do eMMC
+i=0
+while [ $i -lt 50 ]; do
+	if [ -b "/dev/${disk}p1" ] && [ -b /dev/mmcblk0p1 ]; then
+		break
+	fi
+	$bb usleep 100000
+	i=$((i + 1))
+done
+
+[ -b "/dev/${disk}p1" ] || fallback "particao /dev/${disk}p1 nao encontrada"
+$bb mount -t vfat -o ro,noatime "/dev/${disk}p1" /sdboot || fallback "falha ao montar /dev/${disk}p1 RO"
+
+ROOTFS="/sdboot/ultraos/rootfs.squashfs"
+[ -f "$ROOTFS" ] || fallback "arquivo $ROOTFS ausente"
+$bb mount -t squashfs -o ro,loop "$ROOTFS" /newroot || fallback "falha ao montar $ROOTFS"
+
+# Monta /dev/mmcblk0p1 e SYSTEM do stock SOMENTE-LEITURA em /newroot/stock
+if [ -b /dev/mmcblk0p1 ]; then
+	if $bb mount -t vfat -o ro,noatime /dev/mmcblk0p1 /emmcflash; then
+		if [ -f /emmcflash/SYSTEM ]; then
+			$bb mkdir -p /newroot/stock
+			$bb mount -t squashfs -o ro,loop /emmcflash/SYSTEM /newroot/stock || log "aviso: SYSTEM do stock nao montado"
+		fi
+	else
+		log "aviso: /dev/mmcblk0p1 nao montado (continuando sem /stock)"
+	fi
+fi
+
+# Valida estrutura basica do rootfs antes de switch_root
+if [ ! -e /newroot/sbin/init ]; then
+	fallback "/sbin/init ausente em rootfs.squashfs"
+fi
+if [ ! -x /newroot/bin/busybox ] && [ ! -x /newroot/usr/bin/busybox ]; then
+	fallback "busybox ausente em rootfs.squashfs"
+fi
+
+log "iniciando UltraOS a0.1 a partir de /dev/${disk}p1 (mmcblk0p2 intacta)"
+
+$bb mkdir -p /newroot/boot /newroot/emmc-flash /newroot/dev 2>/dev/null
+$bb mount --move /sdboot /newroot/boot 2>/dev/null || $bb mount -o bind /sdboot /newroot/boot
+$bb mount --move /emmcflash /newroot/emmc-flash 2>/dev/null || true
+$bb mount --move /dev /newroot/dev
+$bb umount /sys /proc 2>/dev/null
+
+exec $bb switch_root /newroot /sbin/init

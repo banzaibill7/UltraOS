@@ -1,0 +1,7 @@
+#!/bin/sh
+# UltraOS a0.1 - Encerramento limpo (BusyBox rcK)
+
+sync
+umount /data 2>/dev/null || true
+swapoff /dev/zram0 2>/dev/null || true
+sync

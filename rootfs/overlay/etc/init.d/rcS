@@ -1,0 +1,51 @@
+#!/bin/sh
+# UltraOS a0.1 - Inicializacao do userland (BusyBox rcS)
+
+mkdir -p /proc /sys /dev/pts /tmp /run /var/log /data
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o noatime,mode=1777 tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs -o noatime,mode=0755 tmpfs /run 2>/dev/null || true
+mount -t tmpfs -o noatime,mode=0755 tmpfs /var/log 2>/dev/null || true
+
+hostname ultraos 2>/dev/null || true
+
+# Ativa swap comprimida em RAM (zram0, 512 MiB) se disponivel no kernel
+if [ -b /dev/zram0 ] && [ -w /sys/block/zram0/disksize ]; then
+	swapoff /dev/zram0 2>/dev/null || true
+	echo 536870912 > /sys/block/zram0/disksize 2>/dev/null || true
+	mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null || true
+fi
+
+# Tenta montar a particao de dados do microSD (/dev/mmcblk1p2), ou tmpfs se ausente
+data_mounted=0
+if [ -b /dev/mmcblk1p2 ]; then
+	for fstype in exfat ext4 vfat; do
+		if mount -t "$fstype" -o rw,noatime /dev/mmcblk1p2 /data 2>/dev/null; then
+			data_mounted=1
+			echo "DATA_FS=$fstype (/dev/mmcblk1p2)" > /run/ultraos-boot.log
+			break
+		fi
+	done
+fi
+if [ "$data_mounted" -eq 0 ]; then
+	mount -t tmpfs -o noatime,mode=0755 tmpfs /data 2>/dev/null || true
+	echo "DATA_FS=tmpfs (fallback)" > /run/ultraos-boot.log
+fi
+
+# Registra contador de setores escritos no eMMC (campo 7 de /sys/block/mmcblk0/stat)
+emmc_wr="?"
+if [ -r /sys/block/mmcblk0/stat ]; then
+	set -- $(cat /sys/block/mmcblk0/stat)
+	emmc_wr="${7:-?}"
+fi
+{
+	echo "ULTRAOS_VERSION=a0.1"
+	echo "EMMC_SECTORS_WRITTEN=$emmc_wr"
+	if [ -d /stock/etc ]; then
+		echo "STOCK_RO=MOUNTED"
+	else
+		echo "STOCK_RO=ABSENT"
+	fi
+} >> /run/ultraos-boot.log
