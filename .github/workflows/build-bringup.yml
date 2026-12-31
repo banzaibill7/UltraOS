@@ -1,0 +1,82 @@
+name: Build UltraOS Bring-up (Mode 1)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-bringup:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            squashfs-tools \
+            cpio
+
+      - name: Lint, build, and package Mode 1 SD bundle
+        run: |
+          make lint-scripts
+          make build-boot
+          make test-bringup-host
+          make package-bringup
+          (cd out/sd-p1 && sha256sum -c SHA256SUMS)
+          unzip -t out/ultraos-$(tr -d ' \t\r\n' < VERSION)-sd-p1.zip
+
+      - name: Upload SD bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultraos-a0.1-sd-p1
+          path: out/sd-p1/
+          if-no-files-found: error
+
+      - name: Publish pre-release with ZIP asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(tr -d ' \t\r\n' < VERSION)"
+          TAG="${VERSION}-bringup1"
+          ZIP="out/ultraos-${VERSION}-sd-p1.zip"
+          SHA_ZIP="$(sha256sum "$ZIP" | awk '{print $1}')"
+          printf '%s\n' \
+            "Pacote de teste de boot do **UltraOS ${VERSION}** (Modo 1: 100% via microSD, eMMC preservado em somente-leitura)." \
+            "" \
+            "### Conteúdo de \`ultraos-${VERSION}-sd-p1.zip\`" \
+            "- \`boot.scr\`" \
+            "- \`SHA256SUMS\`" \
+            "- \`ultraos/initrd.uimg\`" \
+            "- \`ultraos/rootfs.squashfs\`" \
+            "" \
+            "### Como instalar no microSD (FAT32 MBR)" \
+            "1. Baixe \`ultraos-${VERSION}-sd-p1.zip\`." \
+            "2. Extraia o conteúdo diretamente na **raiz** do cartão microSD (\`boot.scr\`, \`SHA256SUMS\` e a pasta \`ultraos/\`)." \
+            "3. Ejete o cartão com segurança." \
+            "4. Insira no GKD 350H Ultra desligado e ligue. (Remover o microSD volta ao ROCKNIX stock intacto.)" \
+            "" \
+            "### SHA-256" \
+            "- \`ultraos-${VERSION}-sd-p1.zip\`: \`${SHA_ZIP}\`" \
+            '```' \
+            "$(cat out/sd-p1/SHA256SUMS)" \
+            '```' > out/release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --clobber
+            gh release edit "$TAG" --notes-file out/release-notes.md
+          else
+            gh release create "$TAG" "$ZIP" \
+              --target "${GITHUB_SHA}" \
+              --prerelease \
+              --title "UltraOS ${VERSION} — Bring-up Modo 1 (microSD)" \
+              --notes-file out/release-notes.md
+          fi
