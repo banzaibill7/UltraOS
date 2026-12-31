@@ -33,6 +33,7 @@
 #define SFX_RATE       48000
 #define SFX_QUEUE_CAP  16
 #define MAX_SWITCHES   16
+#define MAX_VOL_CTLS   4
 
 typedef struct {
     int16_t *samples; /* estereo intercalado (L, R) em 48 kHz */
@@ -74,7 +75,8 @@ static int g_suspended = 0;
 static int g_quit = 0;
 static float g_peak = 0.0f;
 
-static mixer_vol_t g_vol_ctl;
+static mixer_vol_t g_vol_ctls[MAX_VOL_CTLS];
+static int g_num_vol_ctls = 0;
 static mixer_sw_t g_switches[MAX_SWITCHES];
 static int g_num_switches = 0;
 static char g_audio_info[96] = "OFFLINE / SIMULADO";
@@ -258,7 +260,8 @@ static void log_audio(const char *msg) {
 }
 
 static void discover_mixer(void) {
-    memset(&g_vol_ctl, 0, sizeof(g_vol_ctl));
+    memset(g_vol_ctls, 0, sizeof(g_vol_ctls));
+    g_num_vol_ctls = 0;
     g_num_switches = 0;
 
     int fd = open("/dev/snd/controlC0", O_RDWR);
@@ -292,7 +295,7 @@ static void discover_mixer(void) {
         return;
     }
 
-    int best_score = -1;
+    int vol_scores[MAX_VOL_CTLS] = {0};
     char lbuf[160];
 
     for (unsigned int i = 0; i < list.used; i++) {
@@ -311,7 +314,8 @@ static void discover_mixer(void) {
         if (info.type == SNDRV_CTL_ELEM_TYPE_INTEGER &&
             info.value.integer.max > info.value.integer.min) {
             int score = -1;
-            if (strcmp(name, "Master Playback Volume") == 0) score = 100;
+            if (strcmp(name, "Digital Playback Volume") == 0) score = 110;
+            else if (strcmp(name, "Master Playback Volume") == 0) score = 100;
             else if (strcmp(name, "Master") == 0) score = 95;
             else if (str_contains_ci(name, "master") && str_contains_ci(name, "volume")) score = 90;
             else if (str_contains_ci(name, "dac")) score = 85;
@@ -319,14 +323,32 @@ static void discover_mixer(void) {
             else if (str_contains_ci(name, "volume")) score = 60;
             else if (str_contains_ci(name, "master")) score = 55;
 
-            if (score > best_score) {
-                best_score = score;
-                g_vol_ctl.found = 1;
-                g_vol_ctl.numid = info.id.numid;
-                copy_str_b(g_vol_ctl.name, sizeof(g_vol_ctl.name), name);
-                g_vol_ctl.min_val = info.value.integer.min;
-                g_vol_ctl.max_val = info.value.integer.max;
-                g_vol_ctl.count = (info.count > 0 && info.count <= 16) ? info.count : 1;
+            if (score >= 55) {
+                mixer_vol_t cand;
+                memset(&cand, 0, sizeof(cand));
+                cand.found = 1;
+                cand.numid = info.id.numid;
+                copy_str_b(cand.name, sizeof(cand.name), name);
+                cand.min_val = info.value.integer.min;
+                cand.max_val = info.value.integer.max;
+                cand.count = (info.count > 0 && info.count <= 16) ? info.count : 1;
+
+                /* Insercao ordenada por prioridade (maior score primeiro) */
+                int pos = g_num_vol_ctls;
+                if (pos < MAX_VOL_CTLS) {
+                    g_num_vol_ctls++;
+                } else if (score <= vol_scores[MAX_VOL_CTLS - 1]) {
+                    continue;
+                } else {
+                    pos = MAX_VOL_CTLS - 1;
+                }
+                while (pos > 0 && vol_scores[pos - 1] < score) {
+                    g_vol_ctls[pos] = g_vol_ctls[pos - 1];
+                    vol_scores[pos] = vol_scores[pos - 1];
+                    pos--;
+                }
+                g_vol_ctls[pos] = cand;
+                vol_scores[pos] = score;
             }
         } else if (info.type == SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
                    g_num_switches < MAX_SWITCHES) {
@@ -345,19 +367,21 @@ static void discover_mixer(void) {
     free(ids);
     close(fd);
 
-    if (g_vol_ctl.found) {
-        snprintf(g_audio_info, sizeof(g_audio_info), "ES9018K2M · %s", g_vol_ctl.name);
-        snprintf(lbuf, sizeof(lbuf), "ctl-selected: '%s' range=%ld..%ld count=%u switches=%d",
-                 g_vol_ctl.name, g_vol_ctl.min_val, g_vol_ctl.max_val,
-                 g_vol_ctl.count, g_num_switches);
-        log_audio(lbuf);
+    if (g_num_vol_ctls > 0) {
+        snprintf(g_audio_info, sizeof(g_audio_info), "ES9018K2M · %s", g_vol_ctls[0].name);
+        for (int k = 0; k < g_num_vol_ctls; k++) {
+            snprintf(lbuf, sizeof(lbuf), "ctl-selected[%d]: '%s' range=%ld..%ld count=%u score=%d",
+                     k, g_vol_ctls[k].name, g_vol_ctls[k].min_val, g_vol_ctls[k].max_val,
+                     g_vol_ctls[k].count, vol_scores[k]);
+            log_audio(lbuf);
+        }
     } else {
         copy_str_b(g_audio_info, sizeof(g_audio_info), "ES9018K2M · PCM SW VOL");
         log_audio("ctl-selected: nenhum controle de volume encontrado (usando ganho SW)");
     }
 }
 
-static void apply_mixer_locked(int pct) {
+static void apply_mixer_locked(int pct, int force_bounce) {
     if (g_offline) return;
     int fd = open("/dev/snd/controlC0", O_RDWR);
     if (fd < 0) return;
@@ -372,16 +396,29 @@ static void apply_mixer_locked(int pct) {
         ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val);
     }
 
-    if (g_vol_ctl.found) {
-        long span = g_vol_ctl.max_val - g_vol_ctl.min_val;
-        long raw = g_vol_ctl.min_val + (span * (long)pct + 50L) / 100L;
-        if (raw < g_vol_ctl.min_val) raw = g_vol_ctl.min_val;
-        if (raw > g_vol_ctl.max_val) raw = g_vol_ctl.max_val;
+    for (int k = 0; k < g_num_vol_ctls; k++) {
+        const mixer_vol_t *ctl = &g_vol_ctls[k];
+        long span = ctl->max_val - ctl->min_val;
+        long raw = ctl->min_val + (span * (long)pct + 50L) / 100L;
+        if (raw < ctl->min_val) raw = ctl->min_val;
+        if (raw > ctl->max_val) raw = ctl->max_val;
+
+        if (force_bounce) {
+            /* Forca cache miss no regmap do driver es9018k2m (chip acorda em 0 dB) */
+            long near = (raw > ctl->min_val) ? (raw - 1L) : (raw + 1L);
+            struct snd_ctl_elem_value bval;
+            memset(&bval, 0, sizeof(bval));
+            bval.id.numid = ctl->numid;
+            for (unsigned int c = 0; c < ctl->count; c++) {
+                bval.value.integer.value[c] = near;
+            }
+            ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &bval);
+        }
 
         struct snd_ctl_elem_value val;
         memset(&val, 0, sizeof(val));
-        val.id.numid = g_vol_ctl.numid;
-        for (unsigned int c = 0; c < g_vol_ctl.count; c++) {
+        val.id.numid = ctl->numid;
+        for (unsigned int c = 0; c < ctl->count; c++) {
             val.value.integer.value[c] = raw;
         }
         ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val);
@@ -654,7 +691,7 @@ static void *audio_thread_fn(void *arg) {
 
         float mode_gain = (sfx_mode == 1) ? 0.42f : 0.88f;
         /* Se nao houver mixer hardware, aplica escala de volume por software */
-        float sw_gain = g_vol_ctl.found ? 1.0f : ((float)vol_pct / 100.0f);
+        float sw_gain = (g_num_vol_ctls > 0) ? 1.0f : ((float)vol_pct / 100.0f);
         write_sfx_pcm(pcm_fd, pcm_fmt, pcm_rate, &g_sfx[sfx], mode_gain * sw_gain);
     }
 
@@ -683,7 +720,7 @@ int ultraos_audio_init(int offline) {
     }
 
     discover_mixer();
-    apply_mixer_locked(g_vol_pct);
+    apply_mixer_locked(g_vol_pct, 1);
 
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
@@ -739,7 +776,7 @@ void ultraos_audio_set_volume(int pct) {
     g_vol_pct = pct;
     pthread_mutex_unlock(&g_mtx);
     if (!g_offline && !g_suspended) {
-        apply_mixer_locked(pct);
+        apply_mixer_locked(pct, 0);
     }
 }
 
@@ -790,12 +827,14 @@ void ultraos_audio_suspend(void) {
 
 void ultraos_audio_resume(void) {
     if (!g_initialized || g_offline) return;
-    /* Reaplica imediatamente unmute e volume no ESS ES9018K2M (kernel stock perde no suspend) */
+    /* Aguarda estabilizacao do barramento I2C pos-wake e faz bounce (near -> raw)
+     * para contornar o cache regmap do driver es9018k2m que acorda em 0 dB. */
+    usleep(25000);
     pthread_mutex_lock(&g_mtx);
     int vol = g_vol_pct;
     pthread_mutex_unlock(&g_mtx);
-    apply_mixer_locked(vol);
-    log_audio("resume: volume/unmute reaplicado no DAC ES9018K2M");
+    apply_mixer_locked(vol, 1);
+    log_audio("resume: volume/unmute reaplicado com bounce no DAC ES9018K2M");
 
     pthread_mutex_lock(&g_mtx);
     g_suspended = 0;

@@ -68,6 +68,14 @@ static const char *CAT_LABELS[CAT_COUNT] = {
     "JOGOS", "PORTS", "MÚSICA", "CONQUISTAS", "SISTEMA"
 };
 
+static const uint32_t CAT_ACCENTS[CAT_COUNT] = {
+    RGB(74, 222, 222),  /* JOGOS: ciano */
+    RGB(56, 189, 248),  /* PORTS: azul eletrico */
+    RGB(255, 159, 67),  /* MUSICA: ambar Hi-Fi */
+    RGB(250, 204, 21),  /* CONQUISTAS: ouro */
+    RGB(167, 139, 250)  /* SISTEMA: violeta */
+};
+
 enum {
     VIEW_XMB = 0,
     VIEW_ROMS,
@@ -154,7 +162,8 @@ typedef struct {
     int view;
     int prev_view;
     int cat;
-    float cat_anim;
+    int prev_cat;
+    float cat_trans;
     int sel[CAT_COUNT];
     int scroll[CAT_COUNT];
     int rom_sel;
@@ -502,7 +511,13 @@ static void draw_circle_aa(uint32_t *dst, int cx, int cy, float rad, uint32_t co
     }
 }
 
-static void blit_rgba(uint32_t *dst, int dx, int dy, const uint32_t *src, int sw, int sh, int tint_active, uint32_t tint_col) {
+static void blit_rgba_alpha(uint32_t *dst, int dx, int dy, const uint32_t *src, int sw, int sh,
+                            int alpha_mul, int tint_strength, uint32_t tint_col) {
+    if (alpha_mul <= 0) return;
+    if (alpha_mul > 255) alpha_mul = 255;
+    if (tint_strength < 0) tint_strength = 0;
+    if (tint_strength > 255) tint_strength = 255;
+
     uint8_t tr = (uint8_t)((tint_col >> 16) & 0xFFu);
     uint8_t tg = (uint8_t)((tint_col >> 8) & 0xFFu);
     uint8_t tb = (uint8_t)(tint_col & 0xFFu);
@@ -517,13 +532,16 @@ static void blit_rgba(uint32_t *dst, int dx, int dy, const uint32_t *src, int sw
             uint32_t p = srow[sx];
             int a = (int)((p >> 24) & 0xFFu);
             if (!a) continue;
+            a = (a * alpha_mul) / 255;
+            if (!a) continue;
             uint8_t r = (uint8_t)((p >> 16) & 0xFFu);
             uint8_t g = (uint8_t)((p >> 8) & 0xFFu);
             uint8_t b = (uint8_t)(p & 0xFFu);
-            if (tint_active) {
-                r = (uint8_t)((r * 3 + tr) / 4);
-                g = (uint8_t)((g * 3 + tg) / 4);
-                b = (uint8_t)((b * 3 + tb) / 4);
+            if (tint_strength > 0) {
+                int inv = 255 - tint_strength;
+                r = (uint8_t)(((int)r * inv + (int)tr * tint_strength) / 255);
+                g = (uint8_t)(((int)g * inv + (int)tg * tint_strength) / 255);
+                b = (uint8_t)(((int)b * inv + (int)tb * tint_strength) / 255);
             }
             drow[px] = blend_px(drow[px], r, g, b, a);
         }
@@ -1266,15 +1284,50 @@ static void draw_xmb_bar(uint32_t *dst, const app_t *st) {
     const int xs[CAT_COUNT] = { 280, 540, 800, 1060, 1320 };
     const int cy = 276;
 
-    /* Desenha o dial metalico escovado com halo ciano-ambar sob a categoria ativa */
-    float ax = 280.0f + st->cat_anim * 260.0f;
-    blit_rgba(dst, (int)ax - DIAL_SZ / 2, cy - DIAL_SZ / 2, g_dial_halo, DIAL_SZ, DIAL_SZ, 0, 0);
+    /* Fade out rapido do seletor na categoria anterior */
+    if (st->cat_trans < 0.35f && st->prev_cat != st->cat &&
+        st->prev_cat >= 0 && st->prev_cat < CAT_COUNT) {
+        int out_a = (int)((1.0f - st->cat_trans / 0.35f) * 255.0f);
+        if (out_a > 0) {
+            blit_rgba_alpha(dst, xs[st->prev_cat] - DIAL_SZ / 2, cy - DIAL_SZ / 2,
+                            g_dial_halo, DIAL_SZ, DIAL_SZ, out_a, 0, 0);
+        }
+    }
+
+    /* Aparecimento rapido com piscada e leve brilho na cor da nova categoria */
+    float u = (st->cat_trans <= 0.18f) ? 0.0f : ((st->cat_trans - 0.18f) / 0.82f);
+    if (u > 1.0f) u = 1.0f;
+    float in_mul = u * 2.2f;
+    if (in_mul > 1.0f) in_mul = 1.0f;
+    int in_a = (int)(in_mul * 255.0f);
+    float flash = (u > 0.0f && u < 1.0f) ? powf(sinf(u * (float)M_PI), 1.25f) : 0.0f;
+    uint32_t active_col = CAT_ACCENTS[st->cat];
+
+    /* Aura e anel de brilho na cor da nova categoria */
+    int aura_a = (int)(24.0f + flash * 125.0f);
+    draw_circle_aa(dst, xs[st->cat], cy, 88.0f, active_col, aura_a);
+    if (flash > 0.02f) {
+        draw_circle_aa(dst, xs[st->cat], cy, 66.0f, active_col, (int)(flash * 165.0f));
+    }
+
+    if (in_a > 0) {
+        blit_rgba_alpha(dst, xs[st->cat] - DIAL_SZ / 2, cy - DIAL_SZ / 2,
+                        g_dial_halo, DIAL_SZ, DIAL_SZ, in_a,
+                        (int)(flash * 120.0f), active_col);
+    }
 
     for (int i = 0; i < CAT_COUNT; i++) {
         int active = (i == st->cat);
-        blit_rgba(dst, xs[i] - ICON_SZ / 2, cy - ICON_SZ / 2,
-                  g_cat_icons[i], ICON_SZ, ICON_SZ,
-                  active, RGB(230, 248, 255));
+        if (active) {
+            int icon_tint = (int)(45.0f + flash * 135.0f);
+            blit_rgba_alpha(dst, xs[i] - ICON_SZ / 2, cy - ICON_SZ / 2,
+                            g_cat_icons[i], ICON_SZ, ICON_SZ,
+                            255, icon_tint, active_col);
+        } else {
+            blit_rgba_alpha(dst, xs[i] - ICON_SZ / 2, cy - ICON_SZ / 2,
+                            g_cat_icons[i], ICON_SZ, ICON_SZ,
+                            255, 0, 0);
+        }
         uint32_t lcol = active ? RGB(244, 248, 252) : RGB(154, 166, 182);
         draw_utf8_centered(dst, &UF_MD, xs[i] - 120, 368, 240, 34, CAT_LABELS[i], lcol);
     }
@@ -1331,25 +1384,18 @@ static void draw_list_row(uint32_t *dst, int x, int y, int w, int h, const char 
     }
 }
 
-static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h, const char *big_badge, const char *sub_line, uint32_t accent, double t) {
-    /* Moldura chanfrada com parafusos nos cantos (igual ao mockup) */
+static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h, const char *big_badge, const char *sub_line, uint32_t accent) {
+    /* Moldura chanfrada com parafusos nos cantos (limpa, sem ondas internas) */
     draw_bevel_panel(dst, x, y, w, h, 14, RGB(12, 16, 22), 255);
     fill_round_rect_alpha(dst, x + 16, y + 16, w - 32, h - 32, 10, RGB(18, 24, 33), 255);
 
-    /* Gradiente sutil radial + mini onda decorativa dentro do cartao */
+    /* Gradiente sutil vertical */
     for (int py = y + 20; py < y + h - 20; py++) {
         float ty = (float)(py - (y + 20)) / (float)(h - 40);
         int r = (int)(22.0f - ty * 8.0f);
         int g = (int)(30.0f - ty * 12.0f);
         int b = (int)(42.0f - ty * 16.0f);
         fill_rect(dst, x + 20, py, w - 40, 1, RGB(r, g, b));
-    }
-    for (int i = 0; i < w - 44; i++) {
-        double nx = (double)i / (double)(w - 44);
-        int wy = y + h / 2 + 80 + (int)(sin(nx * 2.0 * M_PI * 1.4 + t * 0.9) * 18.0);
-        fill_rect_alpha(dst, x + 22 + i, wy, 1, 3, accent, 175);
-        int wy2 = y + h / 2 + 94 + (int)(sin(nx * 2.0 * M_PI * 1.1 - t * 0.7 + 1.5) * 15.0);
-        fill_rect_alpha(dst, x + 22 + i, wy2, 1, 2, RGB(255, 159, 67), 135);
     }
 
     /* Parafusos de canto */
@@ -1360,9 +1406,13 @@ static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h, const c
         draw_circle_aa(dst, cx[i] - 1, cy[i] - 1, 3.0f, RGB(120, 132, 148), 190);
     }
 
-    draw_circle_aa(dst, x + w / 2, y + h / 2 - 46, 86.0f, accent, 42);
-    draw_circle_aa(dst, x + w / 2, y + h / 2 - 46, 68.0f, RGB(14, 18, 26), 228);
-    draw_utf8_centered(dst, &UF_XL, x + 40, y + h / 2 - 80, w - 80, 68, big_badge, accent);
+    /* Medalhao central limpo */
+    draw_circle_aa(dst, x + w / 2, y + h / 2 - 24, 88.0f, accent, 42);
+    draw_circle_aa(dst, x + w / 2, y + h / 2 - 24, 70.0f, RGB(14, 18, 26), 228);
+    draw_utf8_centered(dst, &UF_XL, x + 40, y + h / 2 - 58, w - 80, 68, big_badge, accent);
+
+    /* Filete sutil de separacao acima da legenda */
+    fill_rect_alpha(dst, x + 100, y + h - 106, w - 200, 2, accent, 110);
     draw_utf8_centered(dst, &UF_SM, x + 40, y + h - 88, w - 80, 34, sub_line, RGB(196, 208, 222));
 }
 
@@ -1406,7 +1456,7 @@ static const char *SYS_LABELS[SYS_COUNT] = {
     "Desligar Aparelho"
 };
 
-static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
+static void draw_xmb_content(uint32_t *dst, const app_t *st) {
     const int lx = 56, ly = 456, lw = 812, rh = 98, gap = 16;
     const int visible = 7;
 
@@ -1433,7 +1483,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, p->name, RGB(240, 246, 252));
         char sub[96];
         snprintf(sub, sizeof(sub), "%d arquivo(s) · /roms/%s/", st->rom_count, p->dir);
-        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent, t);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         char oled[96];
         snprintf(oled, sizeof(oled), "%s · %s", p->core_hint, p->meta);
@@ -1460,7 +1510,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, p->name, RGB(240, 246, 252));
         char sub[96];
         snprintf(sub, sizeof(sub), "%d jogo(s) encontrados · /roms/%s/", p->count, p->dir);
-        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent, t);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         char oled[96];
         snprintf(oled, sizeof(oled), "%s · %s", p->badge, p->meta);
@@ -1480,7 +1530,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
                           (idx == cur_sel), RGB(74, 222, 222));
         }
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "Ports & PortMaster", RGB(240, 246, 252));
-        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222), t);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM 0.3", RGB(110, 247, 178));
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Itens detectados no cartão:", RGB(174, 186, 202));
@@ -1496,7 +1546,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
                           (idx == cur_sel), RGB(255, 159, 67));
         }
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "DAC Hi-Fi ESS ES9018K2M", RGB(240, 246, 252));
-        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "ES9018", st->audio_info, RGB(255, 159, 67), t);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "ES9018", st->audio_info, RGB(255, 159, 67));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "ALSA DIRETO · 48 KHZ · BIT-PERFECT", RGB(110, 247, 178));
         char vline[64];
@@ -1517,7 +1567,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430,
                           st->cfg.ra_mode ? "HARD" : "SOFT",
                           "Wi-Fi + login chegam na fase 0.3",
-                          RGB(250, 204, 21), t);
+                          RGB(250, 204, 21));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76,
                            st->cfg.ra_mode ? "MODO: HARDCORE (SALVO NO SD)" : "MODO: SOFTCORE (SALVO NO SD)",
@@ -1627,7 +1677,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
             break;
         }
         draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, SYS_LABELS[cur_sel], RGB(240, 246, 252));
-        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, big, sub, acc, t);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, big, sub, acc);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
         char emmc_ln[96];
@@ -1767,7 +1817,7 @@ static void render_frame(const app_t *st, double t, float peak) {
         draw_diag_view(g_canvas, st);
     } else {
         draw_xmb_bar(g_canvas, st);
-        draw_xmb_content(g_canvas, st, t);
+        draw_xmb_content(g_canvas, st);
         if (st->view == VIEW_QUICK) {
             draw_quick_menu(g_canvas, st);
         }
@@ -1920,15 +1970,18 @@ static void do_deep_sleep(app_t *st, int *ev_fds) {
     if (st->cfg_dirty) save_config(st);
 
     ultraos_audio_suspend();
-    write_int_file("/sys/class/backlight/backlight/brightness", 0);
-    write_int_file("/sys/class/backlight/backlight/bl_power", 4);
 
     sync();
     write_text_file("/sys/power/state", "mem\n");
 
-    /* Wake: restaura tela, limpa falso KEY_POWER e reaplica volume do DAC ES9018K2M */
-    write_int_file("/sys/class/backlight/backlight/bl_power", 0);
-    apply_backlight_pct(st, st->cfg.brightness_pct);
+    /* Wake: kernel DRM/pwm-backlight retoma no brilho atual; so reescreve se divergir */
+    char bbuf[32];
+    if (read_text_file("/sys/class/backlight/backlight/brightness", bbuf, sizeof(bbuf)) == 0) {
+        int cur_hw = atoi(bbuf);
+        if (cur_hw != st->cur_backlight) {
+            apply_backlight_pct(st, st->cfg.brightness_pct);
+        }
+    }
     drain_events(ev_fds, 8);
     memset(st->buttons, 0, sizeof(st->buttons));
     memset(st->prev_buttons, 0, sizeof(st->prev_buttons));
@@ -2051,7 +2104,12 @@ static void adjust_sys_item(app_t *st, int idx, int dir) {
 }
 
 static void switch_category(app_t *st, int delta) {
-    st->cat = (st->cat + delta + CAT_COUNT) % CAT_COUNT;
+    int next = (st->cat + delta + CAT_COUNT) % CAT_COUNT;
+    if (next != st->cat) {
+        st->prev_cat = st->cat;
+        st->cat = next;
+        st->cat_trans = 0.0f;
+    }
     st->view = VIEW_XMB;
     st->wave_boost = 1.0f;
     ultraos_audio_play(SFX_CAT_MOVE);
@@ -2243,6 +2301,8 @@ int main(int argc, char **argv) {
     st.cur_backlight = 191;
     st.cat = CAT_JOGOS;
     st.sel[CAT_JOGOS] = 1; /* Sega Saturn em foco por padrao */
+    st.prev_cat = CAT_JOGOS;
+    st.cat_trans = 1.0f;
 
     build_background();
     build_dial_halo();
@@ -2258,13 +2318,13 @@ int main(int argc, char **argv) {
         refresh_telemetry(&st);
         if (strcmp(argv[1], "--test-render-sys") == 0) {
             st.cat = CAT_SISTEMA;
-            st.cat_anim = (float)CAT_SISTEMA;
             st.sel[CAT_SISTEMA] = 1; /* Volume DAC */
         } else {
             st.cat = CAT_JOGOS;
-            st.cat_anim = 0.0f;
             st.sel[CAT_JOGOS] = 1; /* Sega Saturn (mostrando PICO-8 na lista!) */
         }
+        st.prev_cat = st.cat;
+        st.cat_trans = 1.0f;
         render_frame(&st, 1.35, 0.45f);
         int rc = save_ppm(argv[2]);
         ultraos_audio_shutdown();
@@ -2358,8 +2418,11 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Animacao suave da barra XMB e do boost das ondas */
-        st.cat_anim += ((float)st.cat - st.cat_anim) * 0.28f;
+        /* Transicao rapida (fade out -> brilho na nova categoria, ~180 ms) */
+        if (st.cat_trans < 1.0f) {
+            st.cat_trans += (float)dt / 0.18f;
+            if (st.cat_trans > 1.0f) st.cat_trans = 1.0f;
+        }
         st.wave_boost *= 0.90f;
 
         /* Atalhos globais de energia */
