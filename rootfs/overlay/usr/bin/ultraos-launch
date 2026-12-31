@@ -8,7 +8,7 @@
 LOG="/data/ultraos-launch.log"
 
 mkdir -p /data /data/home /data/config /data/share /data/retroarch/config \
-	/tmp/cache /run/ultraos \
+	/tmp/cache /tmp/playlists /tmp/overlays /tmp/database /tmp/shaders /tmp/assets /run/ultraos \
 	/mnt/sd/bios /mnt/sd/saves /mnt/sd/states /mnt/sd/screenshots /mnt/sd/cores 2>/dev/null || true
 chmod 0700 /run/ultraos 2>/dev/null || true
 
@@ -186,7 +186,7 @@ audio_out_rate = "48000"
 audio_sync = "true"
 audio_enable = "true"
 
-input_driver = "linuxraw"
+input_driver = "sdl2"
 input_joypad_driver = "linuxraw"
 input_autodetect_enable = "false"
 input_player1_joypad_index = "0"
@@ -238,8 +238,8 @@ sort_savestates_enable = "true"
 cheevos_hardcore_mode_enable = "$RA_HC"
 EOF
 
-echo "EXEC=$RA_BIN -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
-"$RA_BIN" -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
+echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
+"$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
 rc=$?
 sync
 echo "ULTRAOS_EXIT=$rc" >> "$LOG"

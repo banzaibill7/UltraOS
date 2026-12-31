@@ -2602,6 +2602,7 @@ static void read_last_launch_error(char *out, size_t sz) {
     FILE *fp = fopen("/data/ultraos-launch.log", "r");
     if (!fp) return;
     char line[256];
+    char first_ra_err[128] = "";
     char last_err[128] = "";
     char last_any[128] = "";
     while (fgets(line, sizeof(line), fp)) {
@@ -2612,12 +2613,21 @@ static void read_last_launch_error(char *out, size_t sz) {
         if (l == 0) continue;
         if (strncmp(line, "ERRO:", 5) == 0) {
             copy_str(last_err, sizeof(last_err), line + (line[5] == ' ' ? 6 : 5));
-        } else if (strncmp(line, "ULTRAOS_EXIT=", 13) != 0) {
+        } else if (!first_ra_err[0]) {
+            const char *er = strstr(line, "[ERROR]");
+            if (er) {
+                er += 7;
+                while (*er == ' ' || *er == '\t' || *er == ':') er++;
+                if (*er) copy_str(first_ra_err, sizeof(first_ra_err), er);
+            }
+        }
+        if (strncmp(line, "ULTRAOS_EXIT=", 13) != 0) {
             copy_str(last_any, sizeof(last_any), line);
         }
     }
     fclose(fp);
     if (last_err[0]) copy_str(out, sz, last_err);
+    else if (first_ra_err[0]) copy_str(out, sz, first_ra_err);
     else if (last_any[0]) copy_str(out, sz, last_any);
 }
 
