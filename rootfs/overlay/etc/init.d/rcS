@@ -8,8 +8,16 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=1777 tmpfs /tmp 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=0755 tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=0755 tmpfs /var/log 2>/dev/null || true
-mkdir -p /run/ultraos /run/rocknix /tmp/cache 2>/dev/null || true
+mkdir -p /run/ultraos /run/rocknix /run/kernel-overlays /tmp/cache 2>/dev/null || true
 chmod 0700 /run/ultraos 2>/dev/null || true
+
+# Expoe firmware e modulos do kernel-overlays RO de /stock (usado por bcmdhd.ko/Wi-Fi)
+if [ -d /stock/usr/lib/kernel-overlays/base/lib/firmware ]; then
+	ln -sfn /stock/usr/lib/kernel-overlays/base/lib/firmware /run/kernel-overlays/firmware 2>/dev/null || true
+fi
+if [ -d /stock/usr/lib/kernel-overlays/base/lib/modules ]; then
+	ln -sfn /stock/usr/lib/kernel-overlays/base/lib/modules /run/kernel-overlays/modules 2>/dev/null || true
+fi
 
 # Loopback local
 ifconfig lo 127.0.0.1 up 2>/dev/null || true

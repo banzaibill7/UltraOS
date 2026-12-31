@@ -2523,6 +2523,8 @@ static void draw_diag_view(uint32_t *dst, const app_t *st) {
     snprintf(ra_ln, sizeof(ra_ln), "RETROARCH (/stock): %s", st->ra_stock_status[0] ? st->ra_stock_status : "?");
     if (strcmp(st->wifi_state, "CONNECTED") == 0) {
         snprintf(wf_ln, sizeof(wf_ln), "WI-FI: %.36s · %s (%d dBm)", st->wifi_ssid, st->wifi_ip, st->wifi_signal);
+    } else if (st->wifi_msg[0]) {
+        snprintf(wf_ln, sizeof(wf_ln), "WI-FI: %s · %.44s", st->wifi_state[0] ? st->wifi_state : "OFF", st->wifi_msg);
     } else {
         snprintf(wf_ln, sizeof(wf_ln), "WI-FI: %s", st->wifi_state[0] ? st->wifi_state : "OFF");
     }
@@ -2533,7 +2535,7 @@ static void draw_diag_view(uint32_t *dst, const app_t *st) {
                        (strcmp(st->wifi_state, "CONNECTED") == 0) ? RGB(74, 222, 222) : RGB(255, 159, 67));
     draw_utf8_ellipsis(dst, &UF_SM, 84, 1126, 664, ll_ln, RGB(224, 232, 242));
     draw_utf8_ellipsis(dst, &UF_SM, 84, 1164, 664, "Logs: /data/ultraos-launch.log · /data/ultraos-ota.log", RGB(152, 166, 184));
-    draw_utf8(dst, &UF_SM, 84, 1196, "Wi-Fi log: /run/ultraos-wifi.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1196, "Wi-Fi log: /data/ultraos-wifi.log", RGB(152, 166, 184));
     draw_utf8(dst, &UF_SM, 84, 1232, "Tire o microSD p/ voltar ao ROCKNIX stock.", RGB(110, 247, 178));
 
     draw_bevel_panel(dst, 816, 264, 736, 1020, 18, RGB(18, 22, 28), 232);

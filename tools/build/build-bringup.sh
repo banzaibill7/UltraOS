@@ -118,7 +118,8 @@ mkdir -p \
 	"$ROOTFS_ROOT/emmc-flash" \
 	"$ROOTFS_ROOT/stock" \
 	"$ROOTFS_ROOT/data" \
-	"$ROOTFS_ROOT/mnt/sd"
+	"$ROOTFS_ROOT/mnt/sd" \
+	"$ROOTFS_ROOT/vendor/etc"
 
 cp "$BB_BIN" "$ROOTFS_ROOT/bin/busybox"
 chmod 755 "$ROOTFS_ROOT/bin/busybox"
@@ -147,6 +148,8 @@ ln -sf ../run/resolv.conf "$ROOTFS_ROOT/etc/resolv.conf"
 ln -sf ../stock/etc/protocols "$ROOTFS_ROOT/etc/protocols"
 ln -sf ../stock/etc/services "$ROOTFS_ROOT/etc/services"
 ln -sf ../stock/etc/pki "$ROOTFS_ROOT/etc/pki"
+ln -sf ../run/kernel-overlays/firmware "$ROOTFS_ROOT/etc/firmware"
+ln -sf ../../run/kernel-overlays/firmware "$ROOTFS_ROOT/vendor/etc/firmware"
 
 cp -a "$REPO_ROOT/rootfs/overlay/etc/." "$ROOTFS_ROOT/etc/"
 chmod 755 "$ROOTFS_ROOT/etc/init.d/rcS" "$ROOTFS_ROOT/etc/init.d/rcK"
