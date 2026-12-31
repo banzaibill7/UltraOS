@@ -65,7 +65,7 @@ if [ -b /dev/mmcblk0p1 ]; then
 fi
 
 # Valida estrutura basica do rootfs antes de switch_root
-if [ ! -e /newroot/sbin/init ]; then
+if [ ! -e /newroot/sbin/init ] && [ ! -L /newroot/sbin/init ]; then
 	fallback "/sbin/init ausente em rootfs.squashfs"
 fi
 if [ ! -x /newroot/bin/busybox ] && [ ! -x /newroot/usr/bin/busybox ]; then

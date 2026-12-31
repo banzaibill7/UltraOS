@@ -120,10 +120,10 @@ chmod 755 "$ROOTFS_ROOT/bin/busybox"
 for app in sh ash ls cat cp mv rm mkdir rmdir ln mount umount grep sed awk tr \
            echo printf sleep usleep hostname mkswap swapon swapoff sync reboot \
            poweroff halt dmesg ps kill uname free df clear id vi find head tail cut sort; do
-	ln -sf /bin/busybox "$ROOTFS_ROOT/bin/$app"
+	ln -sf busybox "$ROOTFS_ROOT/bin/$app"
 done
 for app in init switch_root; do
-	ln -sf /bin/busybox "$ROOTFS_ROOT/sbin/$app"
+	ln -sf ../bin/busybox "$ROOTFS_ROOT/sbin/$app"
 done
 
 cp -a "$REPO_ROOT/rootfs/overlay/etc/." "$ROOTFS_ROOT/etc/"

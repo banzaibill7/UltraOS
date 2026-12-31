@@ -15,6 +15,7 @@ import zlib
 
 IH_MAGIC = 0x27051956
 IH_OS_LINUX = 5
+IH_ARCH_ARM = 2
 IH_ARCH_ARM64 = 22
 IH_TYPE_RAMDISK = 3
 IH_TYPE_SCRIPT = 6
@@ -98,13 +99,15 @@ def build_legacy_image(
 def cmd_script(args: argparse.Namespace) -> int:
     with open(args.input, "r", encoding="utf-8") as fh:
         raw_text = fh.read()
-    # Normaliza finais de linha para LF (Unix)
+    # Normaliza finais de linha para LF (Unix) e garante quebra de linha final
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not text.endswith("\n"):
+        text += "\n"
     validate_uboot_script(text, args.input)
     body = text.encode("utf-8")
-    # Multi-file script payload: [uint32 len][uint32 0 terminator][script bytes]
-    payload = struct.pack(">2I", len(body), 0) + body
-    image = build_legacy_image(payload, IH_TYPE_SCRIPT, args.name)
+    # Multi-file script payload identico ao boot.scr stock: [uint32 len][0xFFFFFFFF][bytes]
+    payload = struct.pack(">2I", len(body), 0xFFFFFFFF) + body
+    image = build_legacy_image(payload, IH_TYPE_SCRIPT, args.name, ih_arch=IH_ARCH_ARM)
     with open(args.output, "wb") as fh:
         fh.write(image)
     print(f"[OK] script gerado: {args.output} ({len(image)} bytes, name='{args.name}')")
@@ -172,8 +175,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print("[ERRO] payload de script curto demais", file=sys.stderr)
             return 1
         slen, term = struct.unpack(">2I", payload[:8])
-        if term != 0 or 8 + slen != len(payload):
-            print(f"[ERRO] tabela de tamanhos de script invalida: slen={slen}, term={term}", file=sys.stderr)
+        if term not in (0, 0xFFFFFFFF) or 8 + slen != len(payload):
+            print(f"[ERRO] tabela de tamanhos de script invalida: slen={slen}, term=0x{term:08x}", file=sys.stderr)
             return 1
         validate_uboot_script(payload[8:].decode("utf-8", errors="replace"), args.file)
 
