@@ -176,6 +176,8 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 static uint32_t g_bg[LW * LH];
 static uint32_t g_canvas[LW * LH];
+static uint32_t g_fb_row32[LW];
+static uint16_t g_fb_row16[LW];
 
 static void on_signal(int sig) {
     (void)sig;
@@ -639,8 +641,14 @@ static void render_frame(const app_state_t *st, double t) {
     draw_rect_border(g_canvas, sx, sy, sw, sh, 2, RGB(74, 222, 222));
     fill_rect(g_canvas, sx + sw / 2, sy + 12, 1, sh - 24, RGB(44, 62, 68));
     fill_rect(g_canvas, sx + 12, sy + sh / 2, sw - 24, 1, RGB(44, 62, 68));
-    int px = sx + sw / 2 + (st->stick_x * (sw / 2 - 20)) / 900;
-    int py = sy + sh / 2 + (st->stick_y * (sh / 2 - 20)) / 900;
+    int cx_val = st->stick_x;
+    int cy_val = st->stick_y;
+    if (cx_val < -900) cx_val = -900;
+    if (cx_val > 900) cx_val = 900;
+    if (cy_val < -900) cy_val = -900;
+    if (cy_val > 900) cy_val = 900;
+    int px = sx + sw / 2 + (cx_val * (sw / 2 - 20)) / 900;
+    int py = sy + sh / 2 + (cy_val * (sh / 2 - 20)) / 900;
     draw_circle(g_canvas, px, py, 16, RGB(255, 159, 67));
     draw_circle(g_canvas, px, py, 8, RGB(74, 222, 222));
 
@@ -707,33 +715,40 @@ static void blit_to_fb(uint8_t *fb, const struct fb_var_screeninfo *vi, const st
     int max_y = rotate_270 ? nat_w : nat_h;
     if (max_x > LW) max_x = LW;
     if (max_y > LH) max_y = LH;
+    if (max_x <= 0 || max_y <= 0) return;
 
-    for (int ly = 0; ly < max_y; ly++) {
-        uint32_t *src_row = g_canvas + ly * LW;
-        if (!rotate_270) {
+    if (!rotate_270) {
+        for (int ly = 0; ly < max_y; ly++) {
+            const uint32_t *src_row = g_canvas + (size_t)ly * LW;
             uint8_t *dst_row = fb + (size_t)ly * stride;
             if (bpp == 4) {
-                uint32_t *d = (uint32_t *)dst_row;
-                for (int lx = 0; lx < max_x; lx++) d[lx] = pack_fb_color(src_row[lx], vi);
+                for (int lx = 0; lx < max_x; lx++) {
+                    g_fb_row32[lx] = pack_fb_color(src_row[lx], vi);
+                }
+                memcpy(dst_row, g_fb_row32, (size_t)max_x * 4u);
             } else {
-                uint16_t *d = (uint16_t *)dst_row;
-                for (int lx = 0; lx < max_x; lx++) d[lx] = (uint16_t)pack_fb_color(src_row[lx], vi);
+                for (int lx = 0; lx < max_x; lx++) {
+                    g_fb_row16[lx] = (uint16_t)pack_fb_color(src_row[lx], vi);
+                }
+                memcpy(dst_row, g_fb_row16, (size_t)max_x * 2u);
             }
-        } else {
-            /* Rotacao 270 graus: logico (lx, ly) -> nativo (ly, nat_h - 1 - lx) */
-            int nx = ly;
+        }
+    } else {
+        /* Rotacao 270 graus: logico (lx, ly) -> nativo (nx = ly, ny = nat_h - 1 - lx).
+         * Empacota uma linha nativa inteira em RAM cacheavel e grava via memcpy linear. */
+        for (int ny = nat_h - max_x; ny < nat_h; ny++) {
+            int lx = nat_h - 1 - ny;
+            uint8_t *dst_row = fb + (size_t)ny * stride;
             if (bpp == 4) {
-                for (int lx = 0; lx < max_x; lx++) {
-                    int ny = nat_h - 1 - lx;
-                    uint32_t *d = (uint32_t *)(fb + (size_t)ny * stride + (size_t)nx * 4);
-                    *d = pack_fb_color(src_row[lx], vi);
+                for (int nx = 0; nx < max_y; nx++) {
+                    g_fb_row32[nx] = pack_fb_color(g_canvas[(size_t)nx * LW + (size_t)lx], vi);
                 }
+                memcpy(dst_row, g_fb_row32, (size_t)max_y * 4u);
             } else {
-                for (int lx = 0; lx < max_x; lx++) {
-                    int ny = nat_h - 1 - lx;
-                    uint16_t *d = (uint16_t *)(fb + (size_t)ny * stride + (size_t)nx * 2);
-                    *d = (uint16_t)pack_fb_color(src_row[lx], vi);
+                for (int nx = 0; nx < max_y; nx++) {
+                    g_fb_row16[nx] = (uint16_t)pack_fb_color(g_canvas[(size_t)nx * LW + (size_t)lx], vi);
                 }
+                memcpy(dst_row, g_fb_row16, (size_t)max_y * 2u);
             }
         }
     }
@@ -749,7 +764,7 @@ static void adjust_backlight(app_state_t *st, int delta) {
     }
 }
 
-static void handle_input_event(app_state_t *st, const struct input_event *ev) {
+static void handle_input_event(app_state_t *st, const struct input_event *ev, int accept_abs) {
     if (ev->type == EV_KEY) {
         int val = (ev->value != 0) ? 1 : 0;
         switch (ev->code) {
@@ -781,7 +796,7 @@ static void handle_input_event(app_state_t *st, const struct input_event *ev) {
             break;
         default: break;
         }
-    } else if (ev->type == EV_ABS) {
+    } else if (ev->type == EV_ABS && accept_abs) {
         if (ev->code == ABS_X) st->stick_x = ev->value;
         else if (ev->code == ABS_Y) st->stick_y = ev->value;
     }
@@ -851,12 +866,28 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Abre /dev/input/event0..3 em modo nao-bloqueante */
-    int ev_fds[4] = {-1, -1, -1, -1};
-    for (int i = 0; i < 4; i++) {
+    /* Abre /dev/input/event0..7 em modo nao-bloqueante, ignorando gsensor */
+    int ev_fds[8];
+    int ev_is_joy[8];
+    for (int i = 0; i < 8; i++) {
+        ev_fds[i] = -1;
+        ev_is_joy[i] = 0;
         char path[32];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        ev_fds[i] = open(path, O_RDONLY | O_NONBLOCK);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        char name[128];
+        memset(name, 0, sizeof(name));
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
+            if (strstr(name, "gsensor") != NULL) {
+                close(fd);
+                continue;
+            }
+            if (strstr(name, "joypad") != NULL || strstr(name, "gkd_atom") != NULL) {
+                ev_is_joy[i] = 1;
+            }
+        }
+        ev_fds[i] = fd;
     }
 
     refresh_telemetry(&st, 0);
@@ -871,11 +902,11 @@ int main(int argc, char **argv) {
         double dt = cur - last_t;
         last_t = cur;
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 8; i++) {
             if (ev_fds[i] < 0) continue;
             struct input_event ev;
             while (read(ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                handle_input_event(&st, &ev);
+                handle_input_event(&st, &ev, ev_is_joy[i]);
             }
         }
 
@@ -905,7 +936,7 @@ int main(int argc, char **argv) {
         nanosleep(&req, NULL);
     }
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 8; i++) {
         if (ev_fds[i] >= 0) close(ev_fds[i]);
     }
     munmap(fb, fb_size);

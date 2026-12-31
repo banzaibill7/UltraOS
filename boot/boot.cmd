@@ -5,6 +5,15 @@
 #   - Apenas 1 condicao por bloco if
 #   - ZERO apostrofos fora de linhas iniciadas com #
 
+if test "${devtype}" = ""; then
+	setenv devtype mmc
+fi
+if test "${devnum}" = ""; then
+	setenv devnum 1
+fi
+if test "${distro_bootpart}" = ""; then
+	setenv distro_bootpart 1
+fi
 setenv bdev "${devtype} ${devnum}:${distro_bootpart}"
 
 setenv rotate 0

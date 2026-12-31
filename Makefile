@@ -1,4 +1,4 @@
-.PHONY: help check-env lint-scripts build-boot test-bringup-host build-bringup clean
+.PHONY: help check-env lint-scripts build-boot test-bringup-host build-bringup package-bringup clean
 
 VERSION := $(strip $(shell cat VERSION))
 REQUIRED_TOOLS := git make gcc aarch64-linux-gnu-gcc mkimage mksquashfs dtc docker python3 zstd ssh cpio
@@ -13,6 +13,7 @@ help:
 	@echo "  make build-boot         Gera e verifica out/boot.scr via mkboot.py"
 	@echo "  make test-bringup-host  Compila ultraos-bringup no host e gera preview PPM"
 	@echo "  make build-bringup      Empacota out/sd-p1/ (aarch64 estático + initrd + squashfs)"
+	@echo "  make package-bringup    Gera out/ultraos-$(VERSION)-sd-p1.zip pronto para o microSD"
 	@echo "  make clean              Remove o diretório de saída out/"
 
 check-env:
@@ -47,6 +48,9 @@ test-bringup-host:
 
 build-bringup:
 	@sh tools/build/build-bringup.sh
+
+package-bringup: build-bringup
+	@python3 -c 'import os, zipfile; root="out/sd-p1"; out="out/ultraos-$(VERSION)-sd-p1.zip"; files=["boot.scr","SHA256SUMS","ultraos/initrd.uimg","ultraos/rootfs.squashfs"]; zf=zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED); [zf.write(os.path.join(root,f), f) for f in files]; zf.close(); print("[OK] ZIP gerado:", out)'
 
 clean:
 	@rm -rf out/
