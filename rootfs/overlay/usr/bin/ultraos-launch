@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.3 - Launcher de emulacao (Hibrido RO sobre /stock)
+# UltraOS 0.4.4 - Launcher de emulacao (Hibrido RO sobre /stock)
 # Uso: ultraos-launch <sys_id> <core_spec> <rom_path> <ra_hardcore_0_1> <analog_dpad_0_1>
 #
 # Garantia de seguranca: nenhuma escrita no eMMC (/stock e estritamente RO).
@@ -11,6 +11,7 @@ LOG="/data/ultraos-launch.log"
 RA_RUN_LOG="/tmp/ultraos-ra-run.log"
 ACTIVE_SHADER_FILE="/run/ultraos/active-shader.path"
 USER_QUIT_FILE="/run/ultraos/user-quit"
+UNZIP_DIR="/tmp/ultraos-unzip"
 SEATD_PID=""
 SWAY_PID=""
 WAYLAND_OK=0
@@ -164,9 +165,101 @@ fallback_cores_for_sys() {
 	esac
 }
 
+extract_zip_rom_if_needed() {
+	case "$SYS_ID" in
+		fbneo|neogeo) return 0 ;;
+	esac
+	rom_lc="$(printf '%s' "$ROM_PATH" | tr '[:upper:]' '[:lower:]')"
+	case "$rom_lc" in
+		*.zip) ;;
+		*) return 0 ;;
+	esac
+
+	zsize="$(ls -ln "$ROM_PATH" 2>/dev/null | awk '{print $5}')"
+	case "$zsize" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	if [ "$zsize" -le 0 ] || [ "$zsize" -gt 209715200 ]; then
+		echo "AVISO: ZIP fora do limite (${zsize} B); passando direto ao emulador" >> "$LOG"
+		return 0
+	fi
+
+	rm -rf "$UNZIP_DIR" 2>/dev/null || true
+	mkdir -p "$UNZIP_DIR" 2>/dev/null || return 0
+	if ! unzip -o -q "$ROM_PATH" -d "$UNZIP_DIR" >> "$LOG" 2>&1; then
+		echo "AVISO: falha ao extrair ZIP; passando arquivo original ao emulador" >> "$LOG"
+		rm -rf "$UNZIP_DIR" 2>/dev/null || true
+		return 0
+	fi
+
+	best_file=""
+	best_rank=-1
+	best_size=-1
+	list_tmp="/tmp/ultraos-unzip.list"
+	find "$UNZIP_DIR" -type f > "$list_tmp" 2>/dev/null || true
+	while IFS= read -r cand; do
+		[ -f "$cand" ] || continue
+		case "$cand" in
+			*/__MACOSX/*|*/.*) continue ;;
+		esac
+		cl="$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')"
+		case "$cl" in
+			*.txt|*.nfo|*.diz|*.xml|*.pdf|*.jpg|*.jpeg|*.bmp|*.gif|*.srm|*.sav|*.state*|*.cfg|*.ini|*.db|*.url|*.htm|*.html)
+				continue
+				;;
+			*.md)
+				if [ "$SYS_ID" = "megadrive" ]; then
+					rank=1
+				else
+					continue
+				fi
+				;;
+			*.p8.png)
+				rank=1
+				;;
+			*.png)
+				continue
+				;;
+			*.m3u)
+				rank=4
+				;;
+			*.cue|*.gdi)
+				rank=3
+				;;
+			*.chd|*.cso|*.pbp|*.iso)
+				rank=2
+				;;
+			*.gba|*.gbc|*.gb|*.sfc|*.smc|*.fig|*.swc|*.gen|*.smd|*.bin|*.nes|*.fds|*.unif|*.sms|*.gg|*.sg|*.pce|*.sgx|*.n64|*.z64|*.v64|*.nds|*.32x|*.p8|*.rom|*.ngp|*.ngc|*.ws|*.wsc)
+				rank=1
+				;;
+			*)
+				rank=0
+				;;
+		esac
+		csize="$(ls -ln "$cand" 2>/dev/null | awk '{print $5}')"
+		case "$csize" in
+			''|*[!0-9]*) csize=0 ;;
+		esac
+		if [ "$rank" -gt "$best_rank" ] || { [ "$rank" -eq "$best_rank" ] && [ "$csize" -gt "$best_size" ]; }; then
+			best_rank="$rank"
+			best_size="$csize"
+			best_file="$cand"
+		fi
+	done < "$list_tmp"
+	rm -f "$list_tmp" 2>/dev/null || true
+
+	if [ -n "$best_file" ]; then
+		ROM_PATH="$best_file"
+		echo "UNZIP_ROM=$ROM_PATH (rank=$best_rank size=$best_size)" >> "$LOG"
+	else
+		echo "AVISO: nenhuma ROM interna valida no ZIP; passando arquivo original" >> "$LOG"
+		rm -rf "$UNZIP_DIR" 2>/dev/null || true
+	fi
+}
+
 write_ra_override() {
 	cat > "$RA_OVR" <<EOF
-# UltraOS 0.4.3 - Override de sessao (gerado automaticamente)
+# UltraOS 0.4.4 - Override de sessao (gerado automaticamente)
 video_driver = "gl"
 video_context_driver = "$RA_CTX_DRIVER"
 video_fullscreen = "true"
@@ -236,6 +329,7 @@ input_reset_btn = "nul"
 input_screenshot_btn = "nul"
 
 system_directory = "$BIOS_DIR"
+cache_directory = "/tmp/cache"
 savefile_directory = "/mnt/sd/saves"
 savestate_directory = "/mnt/sd/states"
 screenshot_directory = "/mnt/sd/screenshots"
@@ -253,6 +347,7 @@ EOF
 
 cleanup() {
 	stop_wayland
+	rm -rf "$UNZIP_DIR" 2>/dev/null || true
 	rm -f "$ACTIVE_SHADER_FILE" "$USER_QUIT_FILE" "$RA_RUN_LOG" 2>/dev/null || true
 	clear_tty
 }
@@ -273,7 +368,7 @@ RA_HARDCORE="${4:-0}"
 ANALOG_DPAD="${5:-0}"
 
 {
-	echo "=== UltraOS 0.4.3 Launch ==="
+	echo "=== UltraOS 0.4.4 Launch ==="
 	echo "DATE=$(date 2>/dev/null || echo '?')"
 	echo "SYS_ID=$SYS_ID"
 	echo "CORE_SPEC=$CORE_SPEC"
@@ -293,6 +388,8 @@ fail() {
 
 [ -n "$CORE_SPEC" ] || fail "Core nao especificado" 10
 [ -f "$ROM_PATH" ] || fail "ROM nao encontrada: $ROM_PATH" 11
+
+extract_zip_rom_if_needed
 
 # Ambiente totalmente isolado no microSD (zero escritas no eMMC)
 export HOME="/data/home"
@@ -552,7 +649,7 @@ fi
 RA_CFG="/data/retroarch/retroarch.cfg"
 if [ ! -f "$RA_CFG" ]; then
 	cat > "$RA_CFG" <<'EOF'
-# UltraOS 0.4.3 - Configuracao base do RetroArch (editavel pelo usuario)
+# UltraOS 0.4.4 - Configuracao base do RetroArch (editavel pelo usuario)
 config_save_on_exit = "true"
 menu_driver = "ozone"
 ozone_menu_color_theme = "1"

@@ -1,4 +1,4 @@
-.PHONY: help check-env lint-scripts build-boot gen-font test-bringup-host test-xmb-host build-bringup package-bringup clean
+.PHONY: help check-env lint-scripts build-boot gen-font gen-ui-assets test-bringup-host test-xmb-host build-bringup package-bringup clean
 
 VERSION := $(strip $(shell cat VERSION))
 REQUIRED_TOOLS := git make gcc aarch64-linux-gnu-gcc mkimage mksquashfs dtc docker python3 zstd ssh cpio
@@ -12,8 +12,9 @@ help:
 	@echo "  make lint-scripts       Valida sintaxe POSIX (sh -n) dos scripts shell"
 	@echo "  make build-boot         Gera e verifica out/boot.scr via mkboot.py"
 	@echo "  make gen-font           Gera out/ultraos_font.h (atlas anti-aliased PT-BR)"
+	@echo "  make gen-ui-assets      Gera out/ultraos_ui_assets.{h,bin} (placas e ícones 3D)"
 	@echo "  make test-bringup-host  Compila ultraos-bringup (a0.1) e gera preview PPM"
-	@echo "  make test-xmb-host      Compila ultraos-xmb (0.4.3) e gera previews PPM"
+	@echo "  make test-xmb-host      Compila ultraos-xmb (0.4.4) e gera previews PPM"
 	@echo "  make build-bringup      Empacota out/sd-p1/ (aarch64 estático + initrd + squashfs)"
 	@echo "  make package-bringup    Gera out/ultraos-$(VERSION)-sd-p1.zip pronto para o microSD"
 	@echo "  make clean              Remove o diretório de saída out/"
@@ -47,13 +48,17 @@ gen-font:
 	@mkdir -p out
 	@python3 tools/build/gen-font-header.py out/ultraos_font.h
 
+gen-ui-assets:
+	@mkdir -p out
+	@python3 tools/build/gen-ui-assets.py out/ultraos_ui_assets.h out/ultraos_ui_assets.bin
+
 test-bringup-host:
 	@mkdir -p out
 	@gcc -O2 -Wall -Wextra -Werror src/ui/ultraos-bringup.c -o out/ultraos-bringup-host -lm
 	@./out/ultraos-bringup-host --test-render out/bringup-preview.ppm
 
-test-xmb-host: gen-font
-	@gcc -O2 -Wall -Wextra -Werror -Iout -Isrc/libs src/ui/ultraos-xmb.c src/libs/ultraos_audio.c -o out/ultraos-xmb-host -pthread -lm
+test-xmb-host: gen-font gen-ui-assets
+	@gcc -O2 -Wall -Wextra -Werror -Iout -Isrc/libs -Wa,-Iout src/ui/ultraos-xmb.c src/libs/ultraos_audio.c src/ui/ultraos_ui_blob.S -o out/ultraos-xmb-host -pthread -lm
 	@./out/ultraos-xmb-host --test-render out/xmb-preview.ppm
 	@./out/ultraos-xmb-host --test-render-sys out/xmb-sys-preview.ppm
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.3 - Empacotador do Modo 1 (100% microSD)
+# UltraOS 0.4.4 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr
@@ -62,7 +62,7 @@ if [ ! -f "$BB_BIN" ]; then
 fi
 
 echo "[*] Limpando area de staging em $OUT..."
-rm -rf "$SD_P1" "$INITRD_ROOT" "$ROOTFS_ROOT" "$OUT/initrd.cpio.gz" "$OUT/ultraos-xmb" "$OUT/ultraos-bringup" "$OUT/ultraos_font.h"
+rm -rf "$SD_P1" "$INITRD_ROOT" "$ROOTFS_ROOT" "$OUT/initrd.cpio.gz" "$OUT/ultraos-xmb" "$OUT/ultraos-bringup" "$OUT/ultraos_font.h" "$OUT/ultraos_ui_assets.h" "$OUT/ultraos_ui_assets.bin"
 mkdir -p "$SD_P1/ultraos" "$INITRD_ROOT/ultraos" "$ROOTFS_ROOT"
 
 # 1. boot.scr
@@ -72,16 +72,19 @@ python3 "$REPO_ROOT/tools/build/mkboot.py" script \
 	--name "UltraOS $VERSION boot"
 python3 "$REPO_ROOT/tools/build/mkboot.py" verify "$SD_P1/boot.scr"
 
-# 2. Atlas de fontes anti-aliased PT-BR
+# 2. Atlas de fontes anti-aliased PT-BR e sprites anodizados
 echo "[*] Gerando atlas de fontes out/ultraos_font.h..."
 python3 "$REPO_ROOT/tools/build/gen-font-header.py" "$OUT/ultraos_font.h"
+echo "[*] Gerando sprites anodizados out/ultraos_ui_assets.{h,bin}..."
+python3 "$REPO_ROOT/tools/build/gen-ui-assets.py" "$OUT/ultraos_ui_assets.h" "$OUT/ultraos_ui_assets.bin"
 
-# 3. ultraos-xmb (binario estatico aarch64 com ALSA + SFX PS5)
-echo "[*] Compilando src/ui/ultraos-xmb.c + src/libs/ultraos_audio.c (static aarch64)..."
+# 3. ultraos-xmb (binario estatico aarch64 com ALSA + SFX PS5 + sprites anodizados)
+echo "[*] Compilando src/ui/ultraos-xmb.c + ultraos_audio.c + ultraos_ui_blob.S (static aarch64)..."
 "$CC_ARM64" -O2 -Wall -Wextra -Werror -static \
-	-I"$OUT" -I"$REPO_ROOT/src/libs" \
+	-I"$OUT" -I"$REPO_ROOT/src/libs" -Wa,-I"$OUT" \
 	"$REPO_ROOT/src/ui/ultraos-xmb.c" \
 	"$REPO_ROOT/src/libs/ultraos_audio.c" \
+	"$REPO_ROOT/src/ui/ultraos_ui_blob.S" \
 	-o "$OUT/ultraos-xmb" -pthread -lm
 
 # 4. initrd.uimg

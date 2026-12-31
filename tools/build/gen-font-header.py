@@ -115,7 +115,13 @@ def main():
 
     sans_bold = find_font(SANS_BOLD_CANDIDATES, "Sans Bold")
     mono_bold = find_font(MONO_BOLD_CANDIDATES, "Mono Bold")
-    _ = find_font(SANS_REG_CANDIDATES, "Sans Regular")
+    sans_reg = find_font(SANS_REG_CANDIDATES, "Sans Regular")
+    mono_reg_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+    ]
+    mono_reg = find_font(mono_reg_candidates, "Mono Regular")
 
     codepoints = build_codepoints()
 
@@ -148,6 +154,10 @@ def main():
             ("UF_LG", sans_bold, 34),
             ("UF_MD", sans_bold, 24),
             ("UF_SM", mono_bold, 19),
+            ("UF_OLED", sans_reg, 52),
+            ("UF_OLED_SM", sans_reg, 36),
+            ("UF_REG", sans_reg, 24),
+            ("UF_MONO", mono_reg, 20),
         ]
         total_bytes = 0
         for sym, path, sz in specs:
