@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.5 - Launcher de emulacao (Hibrido RO sobre /stock)
+# UltraOS 0.5 - Launcher de emulacao (Hibrido RO sobre /stock)
 # Uso: ultraos-launch <sys_id> <core_spec> <rom_path> <ra_hardcore_0_1> <analog_dpad_0_1>
 #
 # Garantia de seguranca: nenhuma escrita no eMMC (/stock e estritamente RO).
@@ -258,8 +258,29 @@ extract_zip_rom_if_needed() {
 }
 
 write_ra_override() {
+	RA_SHADER_EN="false"
+	RA_SHADER_LINE=""
+	if [ -n "$ACTIVE_SHADER" ]; then
+		RA_SHADER_EN="true"
+		RA_SHADER_LINE="video_shader = \"$ACTIVE_SHADER\""
+	fi
+
+	RA_CHEEVOS_EN="false"
+	RA_CHEEVOS_USER=""
+	RA_CHEEVOS_TOKEN=""
+	if [ -f /data/ultraos-ra.cfg ]; then
+		ra_log="$(sed -n 's/^RA_LOGGED=//p' /data/ultraos-ra.cfg | head -n 1 | tr -d '\r')"
+		ra_u="$(sed -n 's/^RA_USER=//p' /data/ultraos-ra.cfg | head -n 1 | tr -d '\r')"
+		ra_t="$(sed -n 's/^RA_TOKEN=//p' /data/ultraos-ra.cfg | head -n 1 | tr -d '\r')"
+		if [ "$ra_log" = "1" ] && [ -n "$ra_u" ] && [ -n "$ra_t" ]; then
+			RA_CHEEVOS_EN="true"
+			RA_CHEEVOS_USER="$ra_u"
+			RA_CHEEVOS_TOKEN="$ra_t"
+		fi
+	fi
+
 	cat > "$RA_OVR" <<EOF
-# UltraOS 0.4.5 - Override de sessao (gerado automaticamente)
+# UltraOS 0.5 - Override de sessao (gerado automaticamente)
 video_driver = "gl"
 video_context_driver = "$RA_CTX_DRIVER"
 video_fullscreen = "true"
@@ -268,7 +289,8 @@ video_rotation = "$RA_VIDEO_ROT"
 video_allow_rotate = "true"
 aspect_ratio_index = "22"
 video_smooth = "false"
-video_shader_enable = "false"
+video_shader_enable = "$RA_SHADER_EN"
+$RA_SHADER_LINE
 video_font_size = "22.000000"
 fps_show = "false"
 
@@ -347,7 +369,13 @@ assets_directory = "/stock/usr/share/retroarch-assets"
 video_shader_dir = "/stock/usr/share/glsl-shaders"
 sort_savefiles_enable = "true"
 sort_savestates_enable = "true"
+cheevos_enable = "$RA_CHEEVOS_EN"
+cheevos_username = "$RA_CHEEVOS_USER"
+cheevos_token = "$RA_CHEEVOS_TOKEN"
 cheevos_hardcore_mode_enable = "$RA_HC"
+cheevos_badges_enable = "true"
+cheevos_verbose_enable = "true"
+cheevos_richpresence_enable = "true"
 EOF
 }
 
@@ -374,7 +402,7 @@ RA_HARDCORE="${4:-0}"
 ANALOG_DPAD="${5:-0}"
 
 {
-	echo "=== UltraOS 0.4.5 Launch ==="
+	echo "=== UltraOS 0.5 Launch ==="
 	echo "DATE=$(date 2>/dev/null || echo '?')"
 	echo "SYS_ID=$SYS_ID"
 	echo "CORE_SPEC=$CORE_SPEC"
@@ -392,10 +420,11 @@ fail() {
 	exit "$rc"
 }
 
-[ -n "$CORE_SPEC" ] || fail "Core nao especificado" 10
-[ -f "$ROM_PATH" ] || fail "ROM nao encontrada: $ROM_PATH" 11
-
-extract_zip_rom_if_needed
+if [ "$SYS_ID" != "retroarch-menu" ]; then
+	[ -n "$CORE_SPEC" ] || fail "Core nao especificado" 10
+	[ -f "$ROM_PATH" ] || fail "ROM nao encontrada: $ROM_PATH" 11
+	extract_zip_rom_if_needed
+fi
 
 # Ambiente totalmente isolado no microSD (zero escritas no eMMC)
 export HOME="/data/home"
@@ -521,10 +550,13 @@ else
 fi
 export SDL_VIDEODRIVER
 
-# Selecao de shader padrao por plataforma (toggle rapido em L3 + B)
+# Selecao de shader padrao por plataforma (ativo por padrao; toggle em L3 + B)
 ACTIVE_SHADER=""
 case "$SYS_ID" in
-	gb|gbc|gba|gamegear|nds)
+	retroarch-menu)
+		ACTIVE_SHADER=""
+		;;
+	gb|gbc|gba|gbp|sgb|gamegear|nds|ws|wsc|wonderswan|wonderswancolor|ngp|ngpc|neogeopocket|lynx|pokemini)
 		if [ -f /stock/usr/share/glsl-shaders/handheld/lcd3x.glslp ]; then
 			ACTIVE_SHADER="/stock/usr/share/glsl-shaders/handheld/lcd3x.glslp"
 		else
@@ -533,16 +565,20 @@ case "$SYS_ID" in
 		;;
 	*)
 		for cand in \
+			/stock/usr/share/glsl-shaders/crt/fakelottes.glslp \
+			/stock/usr/share/glsl-shaders/crt/crt-lottes-fast.glslp \
 			/stock/usr/share/glsl-shaders/crt/zfast-crt.glslp \
 			/stock/usr/share/glsl-shaders/crt/zfast_crt_nogeo.glslp \
 			/stock/usr/share/glsl-shaders/crt/crt-pi.glslp \
-			/stock/usr/share/glsl-shaders/crt/crt-easymode.glslp \
-			/stock/usr/share/glsl-shaders/crt/fakelottes.glslp; do
+			/stock/usr/share/glsl-shaders/crt/crt-easymode.glslp; do
 			if [ -f "$cand" ]; then
 				ACTIVE_SHADER="$cand"
 				break
 			fi
 		done
+		if [ -z "$ACTIVE_SHADER" ]; then
+			ACTIVE_SHADER="$(find /stock/usr/share/glsl-shaders -name 'fakelottes.glslp' 2>/dev/null | head -n 1)"
+		fi
 		;;
 esac
 
@@ -655,7 +691,7 @@ fi
 RA_CFG="/data/retroarch/retroarch.cfg"
 if [ ! -f "$RA_CFG" ]; then
 	cat > "$RA_CFG" <<'EOF'
-# UltraOS 0.4.5 - Configuracao base do RetroArch (editavel pelo usuario)
+# UltraOS 0.5 - Configuracao base do RetroArch (editavel pelo usuario)
 config_save_on_exit = "true"
 menu_driver = "xmb"
 menu_scale_factor = "0.750000"
@@ -668,6 +704,34 @@ if [ "$RA_HARDCORE" = "1" ]; then
 fi
 
 RA_OVR="/tmp/ultraos-ra-override.cfg"
+
+# Modo 3A: Abrir RetroArch puro (sem core/jogo) para configuracao manual
+if [ "$SYS_ID" = "retroarch-menu" ]; then
+	RA_BIN="/stock/usr/bin/retroarch"
+	if [ ! -x "$RA_BIN" ]; then
+		RA_BIN="/stock/usr/bin/retroarch32"
+		RA_LD_PATH="/stock/usr/lib32:/stock/usr/lib32/mali:/stock/usr/lib32/glesonly"
+	fi
+	write_ra_override
+	echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR" >> "$LOG"
+	rm -f "$RA_RUN_LOG" 2>/dev/null || true
+	t0="$(date +%s 2>/dev/null || echo 0)"
+	LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" > "$RA_RUN_LOG" 2>&1
+	rc=$?
+	t1="$(date +%s 2>/dev/null || echo 0)"
+	cat "$RA_RUN_LOG" >> "$LOG" 2>/dev/null || true
+	elapsed="$(calc_elapsed "$t0" "$t1")"
+	if should_fallback_kms "$rc" "$elapsed"; then
+		echo "AVISO: sessao Wayland encerrou prematuramente; relancando RetroArch menu em KMS" >> "$LOG"
+		switch_to_kms_fallback
+		write_ra_override
+		LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" >> "$LOG" 2>&1
+		rc=$?
+	fi
+	sync
+	echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+	exit "$rc"
+fi
 
 # Monta lista deduplicada: core escolhido primeiro, seguido pelos alternativos da plataforma
 CAND_LIST=""
@@ -701,10 +765,15 @@ for cand_spec in $CAND_LIST; do
 	echo "CORE_TRY=$cand_spec CORE_BITS=$CORE_BITS RA_BIN=$RA_BIN" >> "$LOG"
 	write_ra_override
 
-	echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $cand_path $ROM_PATH" >> "$LOG"
 	rm -f "$RA_RUN_LOG" 2>/dev/null || true
 	t0="$(date +%s 2>/dev/null || echo 0)"
-	LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$cand_path" "$ROM_PATH" > "$RA_RUN_LOG" 2>&1
+	if [ -n "$ACTIVE_SHADER" ]; then
+		echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR --set-shader $ACTIVE_SHADER -L $cand_path $ROM_PATH" >> "$LOG"
+		LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" --set-shader "$ACTIVE_SHADER" -L "$cand_path" "$ROM_PATH" > "$RA_RUN_LOG" 2>&1
+	else
+		echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $cand_path $ROM_PATH" >> "$LOG"
+		LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$cand_path" "$ROM_PATH" > "$RA_RUN_LOG" 2>&1
+	fi
 	rc=$?
 	t1="$(date +%s 2>/dev/null || echo 0)"
 	cat "$RA_RUN_LOG" >> "$LOG" 2>/dev/null || true
@@ -721,8 +790,13 @@ for cand_spec in $CAND_LIST; do
 		echo "AVISO: sessao Wayland encerrou prematuramente; relancando RetroArch em KMS" >> "$LOG"
 		switch_to_kms_fallback
 		write_ra_override
-		echo "EXEC_FALLBACK=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $cand_path $ROM_PATH" >> "$LOG"
-		LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$cand_path" "$ROM_PATH" >> "$LOG" 2>&1
+		if [ -n "$ACTIVE_SHADER" ]; then
+			echo "EXEC_FALLBACK=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR --set-shader $ACTIVE_SHADER -L $cand_path $ROM_PATH" >> "$LOG"
+			LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" --set-shader "$ACTIVE_SHADER" -L "$cand_path" "$ROM_PATH" >> "$LOG" 2>&1
+		else
+			echo "EXEC_FALLBACK=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $cand_path $ROM_PATH" >> "$LOG"
+			LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$cand_path" "$ROM_PATH" >> "$LOG" 2>&1
+		fi
 		LAST_RC=$?
 	fi
 	break

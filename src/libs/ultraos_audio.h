@@ -2,6 +2,7 @@
 #define ULTRAOS_AUDIO_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum {
     SFX_CAT_MOVE = 0,  /* Whoom suave e espacial (troca de categoria XMB) */
@@ -44,6 +45,18 @@ void ultraos_audio_resume(void);
 /* Controle direto do mixer (/dev/snd/controlC0) enquanto SFX/PCM estao suspensos (em jogo). */
 void ultraos_audio_set_volume_hw_only(int pct);
 void ultraos_audio_wake_restore_hw_only(void);
+
+/* Streaming PCM Hi-Fi (48 kHz estereo s16le) compartilhando o mesmo DAC ALSA. */
+void ultraos_audio_music_set_active(int active);
+void ultraos_audio_music_set_paused(int paused);
+void ultraos_audio_music_flush(void);
+size_t ultraos_audio_music_free_frames(void);
+size_t ultraos_audio_music_queued_frames(void);
+size_t ultraos_audio_music_write(const int16_t *stereo_s16, size_t frames);
+
+/* Telemetria visual ao vivo para osciloscopio e analisador de 8 barras. */
+void ultraos_audio_get_waveform(float *out_l, float *out_r, int count);
+void ultraos_audio_get_bands(float out8[8]);
 
 /* Encerra thread e libera recursos. */
 void ultraos_audio_shutdown(void);

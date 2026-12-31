@@ -1,0 +1,83 @@
+#!/bin/sh
+# UltraOS 0.5 - Helper de decodificacao e metadados para Player Hi-Fi (48 kHz estereo s16le)
+# Uso:
+#   ultraos-music probe <arquivo>
+#   ultraos-music decode <arquivo> <inicio_segundos>
+#
+# Reaproveita ffmpeg/ffprobe de /stock (somente leitura) para FLAC, ALAC, MP3, OGG, M4A, OPUS, DSD, etc.
+
+set -eu
+
+LD_PATH="/stock/usr/lib:/stock/usr/lib/pulseaudio:/usr/lib"
+
+find_bin() {
+	name="$1"
+	for p in "/stock/usr/bin/$name" "/stock/bin/$name"; do
+		if [ -x "$p" ]; then
+			echo "$p"
+			return 0
+		fi
+	done
+	command -v "$name" 2>/dev/null || return 1
+}
+
+cmd="${1:-}"
+path="${2:-}"
+start_sec="${3:-0}"
+
+if [ -z "$path" ] || [ ! -f "$path" ]; then
+	exit 1
+fi
+
+case "$cmd" in
+	probe)
+		ffp="$(find_bin ffprobe || true)"
+		if [ -n "$ffp" ]; then
+			out="$(LD_LIBRARY_PATH="$LD_PATH" "$ffp" -v error \
+				-select_streams a:0 \
+				-show_entries stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample:format=duration \
+				-of default=noprint_wrappers=1 "$path" 2>/dev/null || true)"
+			codec="$(printf '%s\n' "$out" | sed -n 's/^codec_name=//p' | head -n 1)"
+			rate="$(printf '%s\n' "$out" | sed -n 's/^sample_rate=//p' | head -n 1)"
+			bits="$(printf '%s\n' "$out" | sed -n 's/^bits_per_raw_sample=//p' | head -n 1)"
+			if [ -z "$bits" ] || [ "$bits" = "N/A" ] || [ "$bits" = "0" ]; then
+				bits="$(printf '%s\n' "$out" | sed -n 's/^bits_per_sample=//p' | head -n 1)"
+			fi
+			dur="$(printf '%s\n' "$out" | sed -n 's/^duration=//p' | head -n 1 | cut -d. -f1)"
+			[ "$bits" = "N/A" ] && bits=""
+			[ "$dur" = "N/A" ] && dur=""
+			printf 'CODEC=%s\nRATE=%s\nBITS=%s\nDUR=%s\n' \
+				"${codec:-AUDIO}" "${rate:-48000}" "${bits:-16}" "${dur:-0}"
+			exit 0
+		fi
+		ff="$(find_bin ffmpeg || true)"
+		if [ -n "$ff" ]; then
+			info="$(LD_LIBRARY_PATH="$LD_PATH" "$ff" -hide_banner -i "$path" 2>&1 || true)"
+			dur="$(printf '%s\n' "$info" | awk '/Duration:/{split($2,a,":"); sub(",","",a[3]); print int(a[1])*3600+int(a[2])*60+int(a[3]); exit}')"
+			rate="$(printf '%s\n' "$info" | sed -n 's/.*Audio:.*\([0-9][0-9][0-9][0-9][0-9]\) Hz.*/\1/p' | head -n 1)"
+			codec="$(printf '%s\n' "$info" | sed -n 's/.*Audio:[[:space:]]*\([a-zA-Z0-9_]*\).*/\1/p' | head -n 1)"
+			printf 'CODEC=%s\nRATE=%s\nBITS=16\nDUR=%s\n' \
+				"${codec:-AUDIO}" "${rate:-48000}" "${dur:-0}"
+			exit 0
+		fi
+		printf 'CODEC=AUDIO\nRATE=48000\nBITS=16\nDUR=0\n'
+		;;
+	decode)
+		ff="$(find_bin ffmpeg || true)"
+		if [ -n "$ff" ]; then
+			if [ "${start_sec:-0}" -gt 0 ] 2>/dev/null; then
+				exec env LD_LIBRARY_PATH="$LD_PATH" "$ff" -v error -nostdin \
+					-ss "$start_sec" -i "$path" -vn \
+					-ac 2 -ar 48000 -f s16le pipe:1
+			else
+				exec env LD_LIBRARY_PATH="$LD_PATH" "$ff" -v error -nostdin \
+					-i "$path" -vn \
+					-ac 2 -ar 48000 -f s16le pipe:1
+			fi
+		fi
+		exit 127
+		;;
+	*)
+		exit 2
+		;;
+esac

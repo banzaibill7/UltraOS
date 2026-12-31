@@ -1,11 +1,12 @@
 /*
- * UltraOS 0.3 - Audio nativo ALSA direto para ESS ES9018K2M + SFX estilo PS5
+ * UltraOS 0.5 - Audio nativo ALSA direto para ESS ES9018K2M + SFX PS5 + Musica Hi-Fi
  *
  * Zero dependencias externas: usa apenas <sound/asound.h> + pthread + libm.
  *   - Abre /dev/snd/pcmC0D0p sob demanda e fecha apos ~1.5 s ocioso.
  *   - Suspend deterministico aguarda fechamento total do PCM (zero EBUSY em jogos).
  *   - Descobre controle de volume e switches de unmute em /dev/snd/controlC0.
- *   - Reaplica unmute + volume automaticamente ao sair de Deep Sleep.
+ *   - Curva perceptual suave limitada a -6.0 dB para evitar distorcao em volumes altos.
+ *   - Streaming PCM Hi-Fi compartilhado (48 kHz estereo s16le) com osciloscopio e bandas.
  */
 
 #define _DEFAULT_SOURCE
@@ -32,10 +33,12 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SFX_RATE       48000
-#define SFX_QUEUE_CAP  16
-#define MAX_SWITCHES   16
-#define MAX_VOL_CTLS   4
+#define SFX_RATE          48000
+#define SFX_QUEUE_CAP     16
+#define MAX_SWITCHES      16
+#define MAX_VOL_CTLS      4
+#define MUSIC_RING_FRAMES 65536u
+#define WAVE_POINTS       128
 
 typedef struct {
     int16_t *samples; /* estereo intercalado (L, R) em 48 kHz */
@@ -73,6 +76,19 @@ static ultraos_sfx_t g_queue[SFX_QUEUE_CAP];
 static int g_q_head = 0;
 static int g_q_tail = 0;
 static int g_q_count = 0;
+
+/* Ring buffer de musica estereo s16le em 48 kHz */
+static int16_t g_music_ring[MUSIC_RING_FRAMES * 2u];
+static size_t g_m_head = 0;
+static size_t g_m_tail = 0;
+static size_t g_m_count = 0;
+static int g_music_active = 0;
+static int g_music_paused = 0;
+
+/* Telemetria visual ao vivo */
+static float g_wave_l[WAVE_POINTS];
+static float g_wave_r[WAVE_POINTS];
+static float g_bands[8];
 
 static int g_vol_pct = 65;
 static int g_sfx_mode = 2; /* 0=Mudo, 1=Baixo, 2=Ligado */
@@ -140,11 +156,11 @@ static void normalize_sfx(sfx_buf_t *b, double target_peak) {
     }
     if (max_abs <= 0) return;
     double scale = target_peak / (double)max_abs;
-    double norm_t = tanh(1.12);
+    double norm_t = tanh(1.05);
     for (size_t i = 0; i < total; i++) {
         double x = (double)b->samples[i] * scale;
-        double s = tanh((x / 32767.0) * 1.12) / norm_t;
-        b->samples[i] = clamp_s16(s * 30500.0);
+        double s = tanh((x / 32767.0) * 1.05) / norm_t;
+        b->samples[i] = clamp_s16(s * target_peak);
     }
 }
 
@@ -286,7 +302,7 @@ static void synthesize_all_sfx(void) {
     }
 
     for (int id = 0; id < SFX_COUNT; id++) {
-        normalize_sfx(&g_sfx[id], 30200.0);
+        normalize_sfx(&g_sfx[id], 22000.0);
     }
 }
 
@@ -329,17 +345,17 @@ static void query_mixer_tlv(int fd, mixer_vol_t *ctl) {
 }
 
 static double pct_to_offset_db(int pct) {
-    /* Curva perceptual suave sobre [-45 dB .. 0 dB]: audivel desde 5%, sem salto no topo */
+    /* Curva perceptual equilibrada sobre [-50 dB .. -6 dB] com headroom contra distorcao */
     if (pct <= 0) return -120.0;
-    if (pct >= 100) return 0.0;
+    if (pct >= 100) return -6.0;
     double u = (double)pct / 100.0;
-    return 45.0 * log10(0.10 + 0.90 * u);
+    return -6.0 - 44.0 * pow(1.0 - u, 1.35);
 }
 
 static long pct_to_mixer_raw(const mixer_vol_t *ctl, int pct) {
     long span = ctl->max_val - ctl->min_val;
     if (span <= 0 || pct <= 0) return ctl->min_val;
-    if (pct >= 100) return ctl->max_val;
+    if (pct > 100) pct = 100;
     double offset_db = pct_to_offset_db(pct);
     double frac;
     if (ctl->has_db && ctl->max_db > ctl->min_db) {
@@ -731,20 +747,117 @@ static void close_pcm_and_notify(int *pcm_fd) {
     pthread_mutex_unlock(&g_mtx);
 }
 
+static void update_visual_telemetry_locked(const int16_t *stereo, size_t frames) {
+    if (frames == 0) return;
+    /* Downsample frames -> WAVE_POINTS */
+    for (int i = 0; i < WAVE_POINTS; i++) {
+        size_t idx = ((size_t)i * frames) / (size_t)WAVE_POINTS;
+        if (idx >= frames) idx = frames - 1;
+        g_wave_l[i] = (float)stereo[idx * 2u + 0] / 32767.0f;
+        g_wave_r[i] = (float)stereo[idx * 2u + 1] / 32767.0f;
+    }
+
+    /* 8 bandas aproximadas por energia em janelas/derivadas temporais leves */
+    float b[8] = {0};
+    float lp1 = 0.0f, lp2 = 0.0f, prev = 0.0f, peak = 0.0f;
+    for (size_t i = 0; i < frames; i++) {
+        float m = 0.5f * ((float)stereo[i * 2u + 0] + (float)stereo[i * 2u + 1]) / 32767.0f;
+        float a = fabsf(m);
+        if (a > peak) peak = a;
+        lp1 += 0.03f * (m - lp1);
+        lp2 += 0.14f * (m - lp2);
+        float mid1 = lp2 - lp1;
+        float hi = m - prev;
+        prev = m;
+        float bp = m - lp2;
+        b[0] += fabsf(lp1);
+        b[1] += fabsf(lp1 * 0.65f + mid1 * 0.55f);
+        b[2] += fabsf(mid1);
+        b[3] += fabsf(mid1 * 0.60f + bp * 0.60f);
+        b[4] += fabsf(bp);
+        b[5] += fabsf(bp * 0.55f + hi * 0.45f);
+        b[6] += fabsf(hi * 0.85f);
+        b[7] += fabsf(hi * 1.15f);
+    }
+    float inv = 1.0f / (float)frames;
+    static const float gains[8] = { 3.2f, 3.0f, 3.4f, 3.6f, 3.8f, 4.2f, 4.6f, 5.2f };
+    for (int k = 0; k < 8; k++) {
+        float v = b[k] * inv * gains[k];
+        if (v > 1.0f) v = 1.0f;
+        g_bands[k] = (v > g_bands[k]) ? (g_bands[k] * 0.35f + v * 0.65f)
+                                      : (g_bands[k] * 0.80f + v * 0.20f);
+    }
+    if (peak > g_peak) g_peak = peak;
+}
+
+static void write_raw_pcm_chunk(int fd, int fmt, unsigned int rate, const int16_t *stereo48, size_t frames) {
+    if (frames == 0) return;
+    int16_t buf16[512 * 2];
+    int32_t buf32[512 * 2];
+    size_t out_frames = (rate == SFX_RATE) ? frames : (size_t)(((double)frames * (double)rate) / (double)SFX_RATE);
+    if (out_frames == 0) return;
+
+    size_t pos = 0;
+    while (pos < out_frames) {
+        if (is_audio_stopping()) return;
+        size_t chunk = out_frames - pos;
+        if (chunk > 512) chunk = 512;
+
+        for (size_t i = 0; i < chunk; i++) {
+            size_t sidx = (rate == SFX_RATE) ? (pos + i)
+                                             : (size_t)(((double)(pos + i) * (double)SFX_RATE) / (double)rate);
+            if (sidx >= frames) sidx = frames - 1;
+            int16_t vl = stereo48[sidx * 2u + 0];
+            int16_t vr = stereo48[sidx * 2u + 1];
+            if (fmt == SNDRV_PCM_FORMAT_S16_LE) {
+                buf16[i * 2u + 0] = vl;
+                buf16[i * 2u + 1] = vr;
+            } else {
+                buf32[i * 2u + 0] = ((int32_t)vl) << 16;
+                buf32[i * 2u + 1] = ((int32_t)vr) << 16;
+            }
+        }
+
+        size_t off = 0;
+        while (off < chunk) {
+            if (is_audio_stopping()) return;
+            struct snd_xferi x;
+            memset(&x, 0, sizeof(x));
+            x.buf = (fmt == SNDRV_PCM_FORMAT_S16_LE) ? (void *)(buf16 + off * 2u)
+                                                     : (void *)(buf32 + off * 2u);
+            x.frames = (snd_pcm_uframes_t)(chunk - off);
+            if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
+                if (errno == EPIPE || errno == ESTRPIPE) {
+                    ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
+                    continue;
+                }
+                if (errno == EINTR) continue;
+                return;
+            }
+            if (x.result == 0) return;
+            off += (size_t)x.result;
+        }
+        pos += chunk;
+    }
+}
+
 static void *audio_thread_fn(void *arg) {
     (void)arg;
     int pcm_fd = -1;
     int pcm_fmt = SNDRV_PCM_FORMAT_S16_LE;
     unsigned int pcm_rate = 48000u;
+    int16_t mix_chunk[512 * 2];
 
     for (;;) {
         ultraos_sfx_t sfx = SFX_ITEM_MOVE;
         int has_sfx = 0;
+        size_t music_frames = 0;
         int sfx_mode = 2;
         int vol_pct = 65;
 
         pthread_mutex_lock(&g_mtx);
-        while (g_q_count == 0 && !g_quit && !g_suspended) {
+        while (g_q_count == 0 && !(g_music_active && !g_music_paused && g_m_count > 0) &&
+               !g_quit && !g_suspended) {
             if (pcm_fd < 0) {
                 pthread_cond_wait(&g_cond, &g_mtx);
             } else {
@@ -757,7 +870,8 @@ static void *audio_thread_fn(void *arg) {
                     ts.tv_nsec -= 1000000000L;
                 }
                 int rc = pthread_cond_timedwait(&g_cond, &g_mtx, &ts);
-                if (rc == ETIMEDOUT && g_q_count == 0) {
+                if (rc == ETIMEDOUT && g_q_count == 0 &&
+                    !(g_music_active && !g_music_paused && g_m_count > 0)) {
                     break;
                 }
             }
@@ -779,7 +893,24 @@ static void *audio_thread_fn(void *arg) {
             continue;
         }
 
-        if (g_q_count > 0) {
+        if (g_music_active && !g_music_paused && g_m_count > 0) {
+            music_frames = g_m_count;
+            if (music_frames > 512u) music_frames = 512u;
+            for (size_t i = 0; i < music_frames; i++) {
+                mix_chunk[i * 2u + 0] = g_music_ring[g_m_head * 2u + 0];
+                mix_chunk[i * 2u + 1] = g_music_ring[g_m_head * 2u + 1];
+                g_m_head = (g_m_head + 1u) % MUSIC_RING_FRAMES;
+            }
+            g_m_count -= music_frames;
+            vol_pct = g_vol_pct;
+            sfx_mode = g_sfx_mode;
+            /* Enquanto toca musica, consome fila de SFX sem bloquear o stream */
+            if (g_q_count > 0) {
+                g_q_head = (g_q_head + 1) % SFX_QUEUE_CAP;
+                g_q_count--;
+            }
+            update_visual_telemetry_locked(mix_chunk, music_frames);
+        } else if (g_q_count > 0) {
             sfx = g_queue[g_q_head];
             g_q_head = (g_q_head + 1) % SFX_QUEUE_CAP;
             g_q_count--;
@@ -789,9 +920,38 @@ static void *audio_thread_fn(void *arg) {
         }
         pthread_mutex_unlock(&g_mtx);
 
-        if (!has_sfx) {
+        if (music_frames == 0 && !has_sfx) {
             /* Auto-release apos 1.5 s ocioso para liberar o DAC */
             close_pcm_and_notify(&pcm_fd);
+            continue;
+        }
+
+        if (music_frames > 0) {
+            if (vol_pct <= 0) continue;
+            if (pcm_fd < 0) {
+                pthread_mutex_lock(&g_mtx);
+                if (g_suspended || g_quit) {
+                    pthread_mutex_unlock(&g_mtx);
+                    continue;
+                }
+                g_pcm_open = 1;
+                pthread_mutex_unlock(&g_mtx);
+
+                pcm_fd = open_pcm(&pcm_fmt, &pcm_rate);
+                if (pcm_fd < 0) {
+                    pthread_mutex_lock(&g_mtx);
+                    g_pcm_open = 0;
+                    pthread_cond_broadcast(&g_cond);
+                    pthread_mutex_unlock(&g_mtx);
+                    continue;
+                }
+            }
+            float sw_gain = (g_num_vol_ctls > 0) ? 0.90f
+                                                 : (float)(0.90 * pow(10.0, pct_to_offset_db(vol_pct) / 20.0));
+            for (size_t i = 0; i < music_frames * 2u; i++) {
+                mix_chunk[i] = clamp_s16((double)mix_chunk[i] * (double)sw_gain);
+            }
+            write_raw_pcm_chunk(pcm_fd, pcm_fmt, pcm_rate, mix_chunk, music_frames);
             continue;
         }
 
@@ -839,7 +999,7 @@ int ultraos_audio_init(int offline) {
 
     FILE *fp = fopen("/run/ultraos-audio.log", "w");
     if (fp) {
-        fprintf(fp, "UltraOS 0.4.5 ALSA init\n");
+        fprintf(fp, "UltraOS 0.5 ALSA init\n");
         fclose(fp);
     }
 
@@ -995,6 +1155,97 @@ void ultraos_audio_resume(void) {
     pthread_mutex_lock(&g_mtx);
     g_suspended = 0;
     pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_mtx);
+}
+
+void ultraos_audio_music_set_active(int active) {
+    pthread_mutex_lock(&g_mtx);
+    g_music_active = active ? 1 : 0;
+    if (!g_music_active) {
+        g_m_head = 0;
+        g_m_tail = 0;
+        g_m_count = 0;
+        g_music_paused = 0;
+    }
+    if (g_cond_ready) pthread_cond_signal(&g_cond);
+    pthread_mutex_unlock(&g_mtx);
+}
+
+void ultraos_audio_music_set_paused(int paused) {
+    pthread_mutex_lock(&g_mtx);
+    g_music_paused = paused ? 1 : 0;
+    if (g_cond_ready) pthread_cond_signal(&g_cond);
+    pthread_mutex_unlock(&g_mtx);
+}
+
+void ultraos_audio_music_flush(void) {
+    pthread_mutex_lock(&g_mtx);
+    g_m_head = 0;
+    g_m_tail = 0;
+    g_m_count = 0;
+    pthread_mutex_unlock(&g_mtx);
+}
+
+size_t ultraos_audio_music_free_frames(void) {
+    pthread_mutex_lock(&g_mtx);
+    size_t f = (g_m_count < MUSIC_RING_FRAMES) ? (MUSIC_RING_FRAMES - g_m_count) : 0u;
+    pthread_mutex_unlock(&g_mtx);
+    return f;
+}
+
+size_t ultraos_audio_music_queued_frames(void) {
+    pthread_mutex_lock(&g_mtx);
+    size_t q = g_m_count;
+    pthread_mutex_unlock(&g_mtx);
+    return q;
+}
+
+size_t ultraos_audio_music_write(const int16_t *stereo_s16, size_t frames) {
+    if (!stereo_s16 || frames == 0) return 0;
+    pthread_mutex_lock(&g_mtx);
+    if (!g_music_active) {
+        pthread_mutex_unlock(&g_mtx);
+        return 0;
+    }
+    size_t avail = (g_m_count < MUSIC_RING_FRAMES) ? (MUSIC_RING_FRAMES - g_m_count) : 0u;
+    size_t to_write = (frames < avail) ? frames : avail;
+    for (size_t i = 0; i < to_write; i++) {
+        g_music_ring[g_m_tail * 2u + 0] = stereo_s16[i * 2u + 0];
+        g_music_ring[g_m_tail * 2u + 1] = stereo_s16[i * 2u + 1];
+        g_m_tail = (g_m_tail + 1u) % MUSIC_RING_FRAMES;
+    }
+    g_m_count += to_write;
+    if (g_offline && to_write > 0 && !g_music_paused) {
+        update_visual_telemetry_locked(stereo_s16, to_write);
+    }
+    if (to_write > 0 && g_cond_ready && !g_offline && !g_suspended) {
+        pthread_cond_signal(&g_cond);
+    }
+    pthread_mutex_unlock(&g_mtx);
+    return to_write;
+}
+
+void ultraos_audio_get_waveform(float *out_l, float *out_r, int count) {
+    if (!out_l || !out_r || count <= 0) return;
+    pthread_mutex_lock(&g_mtx);
+    int active = (g_music_active && !g_music_paused);
+    for (int i = 0; i < count; i++) {
+        int idx = (i * WAVE_POINTS) / count;
+        if (idx >= WAVE_POINTS) idx = WAVE_POINTS - 1;
+        out_l[i] = active ? g_wave_l[idx] : 0.0f;
+        out_r[i] = active ? g_wave_r[idx] : 0.0f;
+    }
+    pthread_mutex_unlock(&g_mtx);
+}
+
+void ultraos_audio_get_bands(float out8[8]) {
+    if (!out8) return;
+    pthread_mutex_lock(&g_mtx);
+    for (int k = 0; k < 8; k++) {
+        out8[k] = g_bands[k];
+        g_bands[k] *= (g_music_active && !g_music_paused) ? 0.90f : 0.82f;
+        if (g_bands[k] < 0.01f) g_bands[k] = 0.0f;
+    }
     pthread_mutex_unlock(&g_mtx);
 }
 

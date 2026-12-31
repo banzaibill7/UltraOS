@@ -1,0 +1,197 @@
+#!/bin/sh
+# UltraOS 0.5 - Helper RetroAchievements (login por token, perfil e logout)
+# Uso:
+#   ultraos-ra status
+#   ultraos-ra login <usuario> <senha>
+#   ultraos-ra profile
+#   ultraos-ra logout
+#
+# Seguranca: nunca grava senha em disco; armazena apenas o token oficial de sessao em /data/ultraos-ra.cfg.
+
+set -eu
+
+RA_CFG="/data/ultraos-ra.cfg"
+LOG_FILE="/data/ultraos-ra.log"
+
+mkdir -p /data /run/ultraos 2>/dev/null || true
+
+find_curl() {
+	for c in /stock/usr/bin/curl /stock/bin/curl; do
+		if [ -x "$c" ]; then
+			echo "$c"
+			return 0
+		fi
+	done
+	command -v curl 2>/dev/null || return 1
+}
+
+find_ca() {
+	for f in \
+		/stock/etc/ssl/cacert.pem.system \
+		/run/rocknix/cacert.pem \
+		/stock/etc/ssl/cacert.pem \
+		/etc/ssl/certs/ca-certificates.crt; do
+		if [ -f "$f" ]; then
+			echo "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+cfg_get() {
+	key="$1"
+	if [ -f "$RA_CFG" ]; then
+		sed -n "s/^${key}=//p" "$RA_CFG" | head -n 1 | tr -d '\r'
+	fi
+}
+
+write_cfg() {
+	logged="$1"
+	user="$2"
+	token="$3"
+	score="$4"
+	softcore="$5"
+	msg="$6"
+	tmp="${RA_CFG}.tmp"
+	{
+		printf 'RA_LOGGED=%s\n' "$logged"
+		printf 'RA_USER=%s\n' "$user"
+		printf 'RA_TOKEN=%s\n' "$token"
+		printf 'RA_SCORE=%s\n' "$score"
+		printf 'RA_SOFTCORE_SCORE=%s\n' "$softcore"
+		printf 'RA_MSG=%s\n' "$msg"
+	} > "$tmp"
+	chmod 600 "$tmp" 2>/dev/null || true
+	mv -f "$tmp" "$RA_CFG"
+}
+
+json_str() {
+	key="$1"
+	body="$2"
+	printf '%s' "$body" | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+json_num() {
+	key="$1"
+	body="$2"
+	v="$(printf '%s' "$body" | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n 1)"
+	echo "${v:-0}"
+}
+
+cmd="${1:-status}"
+
+case "$cmd" in
+	status)
+		if [ -f "$RA_CFG" ]; then
+			cat "$RA_CFG"
+		else
+			printf 'RA_LOGGED=0\nRA_USER=\nRA_TOKEN=\nRA_SCORE=0\nRA_SOFTCORE_SCORE=0\nRA_MSG=Desconectado\n'
+		fi
+		;;
+	logout)
+		write_cfg "0" "" "" "0" "0" "Conta desconectada"
+		printf '=== UltraOS 0.5 RA logout ===\n' > "$LOG_FILE"
+		;;
+	login)
+		user="${2:-}"
+		pass="${3:-}"
+		if [ -z "$user" ] || [ -z "$pass" ]; then
+			write_cfg "0" "$user" "" "0" "0" "Informe usuario e senha"
+			exit 1
+		fi
+		curl_bin="$(find_curl || true)"
+		if [ -z "$curl_bin" ] || [ ! -x "$curl_bin" ]; then
+			write_cfg "0" "$user" "" "0" "0" "curl ausente em /stock"
+			exit 1
+		fi
+		ca="$(find_ca || true)"
+		printf '=== UltraOS 0.5 RA login (%s) ===\n' "$user" > "$LOG_FILE"
+		if [ -n "$ca" ]; then
+			body="$("$curl_bin" -sS --connect-timeout 10 --max-time 25 --cacert "$ca" \
+				--data-urlencode "r=login2" \
+				--data-urlencode "u=$user" \
+				--data-urlencode "p=$pass" \
+				"https://retroachievements.org/dorequest.php" 2>>"$LOG_FILE" || true)"
+		else
+			body="$("$curl_bin" -sS --connect-timeout 10 --max-time 25 \
+				--data-urlencode "r=login2" \
+				--data-urlencode "u=$user" \
+				--data-urlencode "p=$pass" \
+				"https://retroachievements.org/dorequest.php" 2>>"$LOG_FILE" || true)"
+		fi
+		ok="$(printf '%s' "$body" | grep -o '"Success"[[:space:]]*:[[:space:]]*true' | head -n 1 || true)"
+		if [ -n "$ok" ]; then
+			ruser="$(json_str "User" "$body")"
+			rtok="$(json_str "Token" "$body")"
+			rscore="$(json_num "Score" "$body")"
+			rsoft="$(json_num "SoftcoreScore" "$body")"
+			[ -n "$ruser" ] || ruser="$user"
+			if [ -z "$rtok" ]; then
+				write_cfg "0" "$ruser" "" "0" "0" "Token nao retornado pelo servidor"
+				exit 1
+			fi
+			write_cfg "1" "$ruser" "$rtok" "$rscore" "$rsoft" "Conectado como $ruser"
+			printf 'RESULT=OK USER=%s SCORE=%s SOFT=%s\n' "$ruser" "$rscore" "$rsoft" >> "$LOG_FILE"
+			exit 0
+		else
+			err="$(json_str "Error" "$body")"
+			if [ -z "$err" ]; then
+				if [ -z "$body" ]; then
+					err="Sem conexao com RetroAchievements"
+				else
+					err="Credenciais invalidas"
+				fi
+			fi
+			write_cfg "0" "$user" "" "0" "0" "$err"
+			printf 'RESULT=ERR MSG=%s\n' "$err" >> "$LOG_FILE"
+			exit 1
+		fi
+		;;
+	profile)
+		user="$(cfg_get RA_USER)"
+		tok="$(cfg_get RA_TOKEN)"
+		old_score="$(cfg_get RA_SCORE)"
+		old_soft="$(cfg_get RA_SOFTCORE_SCORE)"
+		if [ -z "$user" ] || [ -z "$tok" ]; then
+			write_cfg "0" "" "" "0" "0" "Conta nao conectada"
+			exit 1
+		fi
+		curl_bin="$(find_curl || true)"
+		if [ -z "$curl_bin" ] || [ ! -x "$curl_bin" ]; then
+			write_cfg "1" "$user" "$tok" "${old_score:-0}" "${old_soft:-0}" "Offline (cache local)"
+			exit 0
+		fi
+		ca="$(find_ca || true)"
+		if [ -n "$ca" ]; then
+			body="$("$curl_bin" -sS --connect-timeout 8 --max-time 20 --cacert "$ca" \
+				--data-urlencode "r=login2" \
+				--data-urlencode "u=$user" \
+				--data-urlencode "t=$tok" \
+				"https://retroachievements.org/dorequest.php" 2>>"$LOG_FILE" || true)"
+		else
+			body="$("$curl_bin" -sS --connect-timeout 8 --max-time 20 \
+				--data-urlencode "r=login2" \
+				--data-urlencode "u=$user" \
+				--data-urlencode "t=$tok" \
+				"https://retroachievements.org/dorequest.php" 2>>"$LOG_FILE" || true)"
+		fi
+		ok="$(printf '%s' "$body" | grep -o '"Success"[[:space:]]*:[[:space:]]*true' | head -n 1 || true)"
+		if [ -n "$ok" ]; then
+			rscore="$(json_num "Score" "$body")"
+			rsoft="$(json_num "SoftcoreScore" "$body")"
+			write_cfg "1" "$user" "$tok" "$rscore" "$rsoft" "Perfil sincronizado"
+			exit 0
+		fi
+		err="$(json_str "Error" "$body")"
+		if [ -n "$err" ]; then
+			write_cfg "1" "$user" "$tok" "${old_score:-0}" "${old_soft:-0}" "$err"
+			exit 1
+		fi
+		write_cfg "1" "$user" "$tok" "${old_score:-0}" "${old_soft:-0}" "Offline (cache local)"
+		exit 0
+		;;
+	*)
+		exit 2
+		;;
+esac

@@ -1,22 +1,19 @@
 /*
- * UltraOS 0.4.5 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.5 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
- *   - Placas anodizadas escovadas 2x supersampled, cantoneiras aparafusadas, icones 3D e consoles
- *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores 32/64-bit + fallback automatico)
- *   - Wayland sob demanda (seatd + sway transform 270 + MALI_WAYLAND_AFBC=0) com fallback KMS + console oculto + atalhos UDP + shaders LCD3x/CRT
+ *   - Placas anodizadas escovadas 2x supersampled, cantoneiras aparafusadas, icones 3D
+ *   - Player Hi-Fi nativo (pastas em /music/, WAV nativo + FLAC/MP3/OGG/DSD via /stock ffmpeg)
+ *   - Tela de login e perfil RetroAchievements (token oficial, zero senha em disco)
+ *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores 32/64-bit + fallback)
+ *   - Shaders LCD3x/fakelottes ativos por padrao (toggle L3+B) + modo manual Abrir RetroArch
  *   - Wi-Fi nativo (bcmdhd RO + wpa_supplicant + iw + udhcpc), Teclado Virtual (OSK) e OTA atomico
- *   - Fontes anti-aliased PT-BR geradas por tools/build/gen-font-header.py
- *   - 2 ondas assincronas estilo PSP (#4adede + #ff9f43->#9b6bff) em loop row-major otimizado
- *   - Audio nativo ALSA direto para DAC ESS ES9018K2M com SFX estilo PS5
- *   - Deep Sleep real (inclusive em jogo) com restauracao de volume do DAC
- *   - Persistencia atomica em /data/ultraos.cfg e /data/favorites.txt
- *   - Tela integrada de Diagnostico & Controles (evdev + mira TMR)
+ *   - Audio nativo ALSA direto para DAC ESS ES9018K2M com SFX PS5 e headroom -6 dB
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.4.5"
+#define ULTRAOS_VER "0.5"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
@@ -34,6 +31,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -91,13 +89,16 @@ enum {
     VIEW_QUICK,
     VIEW_WIFI,
     VIEW_OTA,
-    VIEW_OSK
+    VIEW_OSK,
+    VIEW_MUSIC_PLAYER
 };
 
 enum {
     OSK_WIFI_PASS = 0,
     OSK_WIFI_SSID,
-    OSK_OTA_TOKEN
+    OSK_OTA_TOKEN,
+    OSK_RA_USER,
+    OSK_RA_PASS
 };
 
 enum {
@@ -108,7 +109,10 @@ enum {
     BG_OTA_CHECK,
     BG_OTA_INSTALL,
     BG_OTA_LOCAL,
-    BG_OTA_ROLLBACK
+    BG_OTA_ROLLBACK,
+    BG_RA_LOGIN,
+    BG_RA_PROFILE,
+    BG_RA_LOGOUT
 };
 
 #define MAX_WIFI_APS 64
@@ -314,6 +318,30 @@ typedef struct {
     int osk_col;
     int osk_page; /* 0=abc, 1=ABC, 2=!@# */
     int osk_mask;
+
+    /* Musica Hi-Fi (pastas em /mnt/sd/music/) */
+    char music_subpath[256];
+    char mp_folder[96];
+    char mp_title[MAX_NAME];
+    char mp_codec[24];
+    int mp_rate;
+    int mp_bits;
+    int mp_dur_sec;
+    int mp_elapsed_sec;
+    int mp_playing;
+    int mp_paused;
+    int mp_track_idx;
+    int mp_track_count;
+    int mp_btn_sel; /* 0=prev, 1=play/pause, 2=next */
+
+    /* RetroAchievements */
+    int ra_logged;
+    char ra_user[64];
+    char ra_pending_user[64];
+    char ra_pending_pass[128];
+    char ra_score[24];
+    char ra_soft_score[24];
+    char ra_msg[96];
 
     /* Worker assincrono */
     pid_t bg_pid;
@@ -1397,11 +1425,8 @@ static void scan_all_media(app_t *st) {
     int pc = scan_folder("/mnt/sd/ports", st->port_files + 1, MAX_FILES - 1, 2);
     st->port_count += pc;
 
-    st->music_count = 1;
-    copy_str(st->music_files[0].name, MAX_NAME, "Testar DAC ESS ES9018K2M");
-    st->music_files[0].is_action = 1;
-    int mc = scan_folder("/mnt/sd/music", st->music_files + 1, MAX_FILES - 1, 3);
-    st->music_count += mc;
+    st->music_subpath[0] = '\0';
+    st->music_count = scan_folder("/mnt/sd/music", st->music_files, MAX_FILES, 3);
 }
 
 static void open_platform_roms(app_t *st, int p_idx, int reset_sub) {
@@ -1424,7 +1449,609 @@ static void open_platform_roms(app_t *st, int p_idx, int reset_sub) {
     st->view = VIEW_ROMS;
 }
 
-/* ---------------- Telemetria, Wi-Fi e OTA ---------------- */
+/* ---------------- Player de Musica Hi-Fi (WAV nativo + /usr/bin/ultraos-music) ---------------- */
+
+typedef struct {
+    char paths[MAX_FILES][512];
+    char names[MAX_FILES][MAX_NAME];
+    int count;
+    int idx;
+    char folder[96];
+    char codec[24];
+    int rate;
+    int bits;
+    int dur_sec;
+    int elapsed_sec;
+    int playing;
+    int paused;
+    int stop_req;
+    int seek_req;
+    int seek_target;
+    int track_change_req;
+    int track_change_idx;
+    pid_t dec_pid;
+} music_engine_t;
+
+static pthread_mutex_t g_mp_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_mp_thread;
+static int g_mp_thread_started = 0;
+static music_engine_t g_mp;
+
+static void music_ext_upper(const char *name, char *out, size_t sz) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || !dot[1]) {
+        copy_str(out, sz, "AUDIO");
+        return;
+    }
+    dot++;
+    size_t i = 0;
+    while (i + 1 < sz && dot[i]) {
+        out[i] = (char)toupper((unsigned char)dot[i]);
+        i++;
+    }
+    out[i] = '\0';
+}
+
+static void music_clean_title(const char *name, char *out, size_t sz) {
+    copy_str(out, sz, name);
+    char *dot = strrchr(out, '.');
+    if (dot && dot != out) *dot = '\0';
+}
+
+static int scan_music_dir(app_t *st, int reset_sub) {
+    if (st->offline_mock) return st->music_count;
+    if (reset_sub) st->music_subpath[0] = '\0';
+    char path[512];
+    if (st->music_subpath[0]) {
+        snprintf(path, sizeof(path), "/mnt/sd/music/%s", st->music_subpath);
+    } else {
+        copy_str(path, sizeof(path), "/mnt/sd/music");
+    }
+    st->music_count = scan_folder(path, st->music_files, MAX_FILES, 3);
+    st->sel[CAT_MUSICA] = 0;
+    st->scroll[CAT_MUSICA] = 0;
+    return st->music_count;
+}
+
+static int mp_parse_wav_header(int fd, int *out_rate, int *out_ch, int *out_bits,
+                               uint32_t *out_data_off, uint32_t *out_data_sz) {
+    uint8_t hdr[12];
+    if (pread(fd, hdr, 12, 0) != 12) return -1;
+    if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) return -1;
+
+    uint32_t off = 12;
+    int got_fmt = 0;
+    int audio_fmt = 0, ch = 0, rate = 0, bits = 0;
+    while (off < 1048576u) {
+        uint8_t chdr[8];
+        if (pread(fd, chdr, 8, (off_t)off) != 8) break;
+        uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) |
+                       ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
+            uint8_t fmtb[16];
+            if (pread(fd, fmtb, 16, (off_t)(off + 8)) != 16) return -1;
+            audio_fmt = (int)((uint16_t)fmtb[0] | ((uint16_t)fmtb[1] << 8));
+            ch = (int)((uint16_t)fmtb[2] | ((uint16_t)fmtb[3] << 8));
+            rate = (int)((uint32_t)fmtb[4] | ((uint32_t)fmtb[5] << 8) |
+                         ((uint32_t)fmtb[6] << 16) | ((uint32_t)fmtb[7] << 24));
+            bits = (int)((uint16_t)fmtb[14] | ((uint16_t)fmtb[15] << 8));
+            if ((audio_fmt == 1 || audio_fmt == 3) && (ch == 1 || ch == 2) &&
+                rate > 0 && (bits == 16 || bits == 24 || bits == 32)) {
+                got_fmt = 1;
+            }
+        } else if (memcmp(chdr, "data", 4) == 0 && got_fmt) {
+            *out_rate = rate;
+            *out_ch = ch;
+            *out_bits = bits;
+            *out_data_off = off + 8;
+            *out_data_sz = csz;
+            return 0;
+        }
+        off += 8 + csz + (csz & 1u);
+    }
+    return -1;
+}
+
+static void mp_probe_file(const char *path, char *codec, size_t csz, int *rate, int *bits, int *dur) {
+    music_ext_upper(path, codec, csz);
+    *rate = 48000;
+    *bits = 16;
+    *dur = 0;
+
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        int wr = 0, wc = 0, wb = 0;
+        uint32_t doff = 0, dsz = 0;
+        if (mp_parse_wav_header(fd, &wr, &wc, &wb, &doff, &dsz) == 0) {
+            copy_str(codec, csz, "WAV");
+            *rate = wr;
+            *bits = wb;
+            uint32_t bpf = (uint32_t)wc * (uint32_t)(wb / 8);
+            if (bpf > 0 && wr > 0) *dur = (int)(dsz / (bpf * (uint32_t)wr));
+            close(fd);
+            return;
+        }
+        close(fd);
+    }
+
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pfd[1], 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, 2); if (dn > 2) close(dn); }
+        close(pfd[0]);
+        close(pfd[1]);
+        char *const argv[] = { (char *)"/usr/bin/ultraos-music", (char *)"probe", (char *)path, NULL };
+        execv("/usr/bin/ultraos-music", argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (pid > 0) {
+        char buf[256];
+        ssize_t n = read(pfd[0], buf, sizeof(buf) - 1);
+        close(pfd[0]);
+        waitpid(pid, NULL, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            char *line = buf;
+            while (line && *line) {
+                char *nl = strchr(line, '\n');
+                if (nl) *nl++ = '\0';
+                if (strncmp(line, "CODEC=", 6) == 0 && line[6]) {
+                    size_t i = 0;
+                    while (i + 1 < csz && line[6 + i]) {
+                        codec[i] = (char)toupper((unsigned char)line[6 + i]);
+                        i++;
+                    }
+                    codec[i] = '\0';
+                } else if (strncmp(line, "RATE=", 5) == 0) {
+                    int v = atoi(line + 5);
+                    if (v > 0) *rate = v;
+                } else if (strncmp(line, "BITS=", 5) == 0) {
+                    int v = atoi(line + 5);
+                    if (v > 0) *bits = v;
+                } else if (strncmp(line, "DUR=", 4) == 0) {
+                    int v = atoi(line + 4);
+                    if (v >= 0) *dur = v;
+                }
+                line = nl;
+            }
+        }
+    } else {
+        close(pfd[0]);
+    }
+}
+
+static void mp_kill_decoder_locked(void) {
+    if (g_mp.dec_pid > 0) {
+        kill(g_mp.dec_pid, SIGTERM);
+        waitpid(g_mp.dec_pid, NULL, 0);
+        g_mp.dec_pid = 0;
+    }
+}
+
+static int mp_decode_wav(const char *path, int start_sec, int *out_ended) {
+    *out_ended = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int rate = 0, ch = 0, bits = 0;
+    uint32_t data_off = 0, data_sz = 0;
+    if (mp_parse_wav_header(fd, &rate, &ch, &bits, &data_off, &data_sz) != 0) {
+        close(fd);
+        return -1;
+    }
+    int bps = bits / 8;
+    uint32_t bpf = (uint32_t)(ch * bps);
+    uint64_t total_in_frames = (bpf > 0) ? ((uint64_t)data_sz / (uint64_t)bpf) : 0u;
+    uint64_t cur_in_frame = (start_sec > 0) ? ((uint64_t)start_sec * (uint64_t)rate) : 0u;
+    if (cur_in_frame >= total_in_frames) {
+        close(fd);
+        *out_ended = 1;
+        return 0;
+    }
+    lseek(fd, (off_t)(data_off + cur_in_frame * bpf), SEEK_SET);
+
+    uint8_t raw[4096];
+    int16_t stereo_in[2048 * 2];
+    int16_t out48[512 * 2];
+    double frac_pos = 0.0;
+    double step = (double)rate / 48000.0;
+    uint64_t out_sent = 0;
+
+    while (cur_in_frame < total_in_frames) {
+        pthread_mutex_lock(&g_mp_mtx);
+        int stop = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
+        int paused = g_mp.paused;
+        g_mp.elapsed_sec = start_sec + (int)(out_sent / 48000u);
+        pthread_mutex_unlock(&g_mp_mtx);
+        if (stop) break;
+        if (paused) { usleep(25000); continue; }
+
+        size_t max_in = sizeof(raw) / (size_t)bpf;
+        if (max_in > 512u) max_in = 512u;
+        uint64_t rem = total_in_frames - cur_in_frame;
+        if ((uint64_t)max_in > rem) max_in = (size_t)rem;
+        ssize_t n = read(fd, raw, max_in * (size_t)bpf);
+        if (n <= 0) { *out_ended = 1; break; }
+        size_t got = (size_t)n / (size_t)bpf;
+        if (got == 0) { *out_ended = 1; break; }
+
+        for (size_t i = 0; i < got; i++) {
+            const uint8_t *p = raw + i * bpf;
+            int16_t l = 0, r = 0;
+            for (int c = 0; c < ch; c++) {
+                const uint8_t *s = p + c * bps;
+                int16_t v = 0;
+                if (bits == 16) {
+                    v = (int16_t)((uint16_t)s[0] | ((uint16_t)s[1] << 8));
+                } else if (bits == 24) {
+                    int32_t w = ((int32_t)(int8_t)s[2] << 16) | ((int32_t)s[1] << 8) | (int32_t)s[0];
+                    v = (int16_t)(w >> 8);
+                } else {
+                    int32_t w = (int32_t)((uint32_t)s[0] | ((uint32_t)s[1] << 8) |
+                                          ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24));
+                    v = (int16_t)(w >> 16);
+                }
+                if (c == 0) l = v;
+                else r = v;
+            }
+            if (ch == 1) r = l;
+            stereo_in[i * 2u + 0] = l;
+            stereo_in[i * 2u + 1] = r;
+        }
+        cur_in_frame += got;
+
+        /* Resample linear leve para 48 kHz estereo */
+        if (rate == 48000) {
+            size_t off = 0;
+            while (off < got) {
+                pthread_mutex_lock(&g_mp_mtx);
+                int sreq = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
+                int pr = g_mp.paused;
+                pthread_mutex_unlock(&g_mp_mtx);
+                if (sreq) break;
+                if (pr) { usleep(20000); continue; }
+                size_t w = ultraos_audio_music_write(stereo_in + off * 2u, got - off);
+                if (w == 0) { usleep(10000); continue; }
+                off += w;
+                out_sent += w;
+            }
+        } else {
+            size_t o = 0;
+            while (frac_pos < (double)got) {
+                size_t i0 = (size_t)frac_pos;
+                size_t i1 = (i0 + 1 < got) ? (i0 + 1) : i0;
+                double t = frac_pos - (double)i0;
+                out48[o * 2u + 0] = (int16_t)((1.0 - t) * stereo_in[i0 * 2u + 0] + t * stereo_in[i1 * 2u + 0]);
+                out48[o * 2u + 1] = (int16_t)((1.0 - t) * stereo_in[i0 * 2u + 1] + t * stereo_in[i1 * 2u + 1]);
+                o++;
+                frac_pos += step;
+                if (o >= 512u || frac_pos >= (double)got) {
+                    size_t off = 0;
+                    while (off < o) {
+                        pthread_mutex_lock(&g_mp_mtx);
+                        int sreq = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
+                        int pr = g_mp.paused;
+                        pthread_mutex_unlock(&g_mp_mtx);
+                        if (sreq) break;
+                        if (pr) { usleep(20000); continue; }
+                        size_t w = ultraos_audio_music_write(out48 + off * 2u, o - off);
+                        if (w == 0) { usleep(10000); continue; }
+                        off += w;
+                        out_sent += w;
+                    }
+                    o = 0;
+                }
+            }
+            frac_pos -= (double)got;
+            if (frac_pos < 0.0) frac_pos = 0.0;
+        }
+    }
+    if (cur_in_frame >= total_in_frames) *out_ended = 1;
+    close(fd);
+    return 0;
+}
+
+static int mp_decode_helper(const char *path, int start_sec, int *out_ended) {
+    *out_ended = 0;
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    char sbuf[16];
+    snprintf(sbuf, sizeof(sbuf), "%d", start_sec > 0 ? start_sec : 0);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pfd[1], 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, 2); if (dn > 2) close(dn); }
+        close(pfd[0]);
+        close(pfd[1]);
+        char *const argv[] = {
+            (char *)"/usr/bin/ultraos-music", (char *)"decode", (char *)path, sbuf, NULL
+        };
+        execv("/usr/bin/ultraos-music", argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (pid < 0) {
+        close(pfd[0]);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_mp_mtx);
+    g_mp.dec_pid = pid;
+    pthread_mutex_unlock(&g_mp_mtx);
+
+    int16_t buf[512 * 2];
+    uint64_t out_sent = 0;
+    int aborted = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_mp_mtx);
+        int stop = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
+        int paused = g_mp.paused;
+        g_mp.elapsed_sec = start_sec + (int)(out_sent / 48000u);
+        pthread_mutex_unlock(&g_mp_mtx);
+        if (stop) { aborted = 1; break; }
+        if (paused) { usleep(25000); continue; }
+
+        ssize_t n = read(pfd[0], buf, sizeof(buf));
+        if (n == 0) { *out_ended = 1; break; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        size_t frames = (size_t)n / 4u;
+        size_t off = 0;
+        while (off < frames) {
+            pthread_mutex_lock(&g_mp_mtx);
+            int sreq = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
+            int pr = g_mp.paused;
+            pthread_mutex_unlock(&g_mp_mtx);
+            if (sreq) { aborted = 1; break; }
+            if (pr) { usleep(20000); continue; }
+            size_t w = ultraos_audio_music_write(buf + off * 2u, frames - off);
+            if (w == 0) { usleep(10000); continue; }
+            off += w;
+            out_sent += w;
+        }
+        if (aborted) break;
+    }
+    close(pfd[0]);
+    pthread_mutex_lock(&g_mp_mtx);
+    if (aborted) mp_kill_decoder_locked();
+    else if (g_mp.dec_pid > 0) {
+        waitpid(g_mp.dec_pid, NULL, 0);
+        g_mp.dec_pid = 0;
+    }
+    pthread_mutex_unlock(&g_mp_mtx);
+    return (out_sent > 0 || *out_ended) ? 0 : -1;
+}
+
+static void *music_player_thread_fn(void *arg) {
+    (void)arg;
+    for (;;) {
+        char path[512];
+        int start_sec = 0;
+        pthread_mutex_lock(&g_mp_mtx);
+        if (g_mp.stop_req || g_mp.count <= 0) {
+            g_mp.playing = 0;
+            g_mp.stop_req = 0;
+            pthread_mutex_unlock(&g_mp_mtx);
+            ultraos_audio_music_set_active(0);
+            break;
+        }
+        if (g_mp.track_change_req) {
+            g_mp.idx = (g_mp.track_change_idx + g_mp.count) % g_mp.count;
+            g_mp.track_change_req = 0;
+            g_mp.seek_req = 0;
+            g_mp.seek_target = 0;
+            g_mp.elapsed_sec = 0;
+            ultraos_audio_music_flush();
+        }
+        if (g_mp.seek_req) {
+            start_sec = g_mp.seek_target;
+            if (start_sec < 0) start_sec = 0;
+            if (g_mp.dur_sec > 0 && start_sec > g_mp.dur_sec - 1) start_sec = g_mp.dur_sec - 1;
+            g_mp.seek_req = 0;
+            g_mp.elapsed_sec = start_sec;
+            ultraos_audio_music_flush();
+        } else {
+            start_sec = g_mp.elapsed_sec;
+        }
+        copy_str(path, sizeof(path), g_mp.paths[g_mp.idx]);
+        pthread_mutex_unlock(&g_mp_mtx);
+
+        char codec[24];
+        int rate = 48000, bits = 16, dur = 0;
+        mp_probe_file(path, codec, sizeof(codec), &rate, &bits, &dur);
+        pthread_mutex_lock(&g_mp_mtx);
+        copy_str(g_mp.codec, sizeof(g_mp.codec), codec);
+        g_mp.rate = rate;
+        g_mp.bits = bits;
+        g_mp.dur_sec = dur;
+        pthread_mutex_unlock(&g_mp_mtx);
+
+        ultraos_audio_music_set_active(1);
+        int ended = 0;
+        int rc = mp_decode_wav(path, start_sec, &ended);
+        if (rc != 0) {
+            rc = mp_decode_helper(path, start_sec, &ended);
+        }
+
+        pthread_mutex_lock(&g_mp_mtx);
+        if (g_mp.stop_req) {
+            g_mp.playing = 0;
+            g_mp.stop_req = 0;
+            pthread_mutex_unlock(&g_mp_mtx);
+            ultraos_audio_music_set_active(0);
+            break;
+        }
+        if (g_mp.track_change_req || g_mp.seek_req) {
+            pthread_mutex_unlock(&g_mp_mtx);
+            continue;
+        }
+        if (ended) {
+            g_mp.idx = (g_mp.idx + 1) % g_mp.count;
+            g_mp.elapsed_sec = 0;
+            pthread_mutex_unlock(&g_mp_mtx);
+            continue;
+        }
+        /* Erro de decodificacao (ex: ffmpeg ausente): avisa e para */
+        g_mp.playing = 0;
+        pthread_mutex_unlock(&g_mp_mtx);
+        ultraos_audio_music_set_active(0);
+        break;
+    }
+    return NULL;
+}
+
+static void mp_stop(void) {
+    if (g_mp_thread_started) {
+        pthread_mutex_lock(&g_mp_mtx);
+        g_mp.stop_req = 1;
+        g_mp.paused = 0;
+        mp_kill_decoder_locked();
+        pthread_mutex_unlock(&g_mp_mtx);
+        ultraos_audio_music_set_paused(0);
+        ultraos_audio_music_set_active(0);
+        pthread_join(g_mp_thread, NULL);
+        g_mp_thread_started = 0;
+    }
+    pthread_mutex_lock(&g_mp_mtx);
+    g_mp.playing = 0;
+    g_mp.paused = 0;
+    g_mp.elapsed_sec = 0;
+    pthread_mutex_unlock(&g_mp_mtx);
+}
+
+static void mp_start_from_current_list(app_t *st, int clicked_file_idx) {
+    if (st->offline_mock) return;
+    mp_stop();
+
+    char dir_path[384];
+    if (st->music_subpath[0]) {
+        snprintf(dir_path, sizeof(dir_path), "/mnt/sd/music/%s", st->music_subpath);
+    } else {
+        copy_str(dir_path, sizeof(dir_path), "/mnt/sd/music");
+    }
+
+    pthread_mutex_lock(&g_mp_mtx);
+    memset(&g_mp, 0, sizeof(g_mp));
+    const char *folder_lbl = st->music_subpath[0] ? strrchr(st->music_subpath, '/') : NULL;
+    copy_str(g_mp.folder, sizeof(g_mp.folder),
+             st->music_subpath[0] ? (folder_lbl ? folder_lbl + 1 : st->music_subpath) : "music");
+    int sel_track = 0;
+    for (int i = 0; i < st->music_count && g_mp.count < MAX_FILES; i++) {
+        if (st->music_files[i].is_dir) continue;
+        if (i == clicked_file_idx) sel_track = g_mp.count;
+        int w = snprintf(g_mp.paths[g_mp.count], sizeof(g_mp.paths[0]), "%s/%s",
+                         dir_path, st->music_files[i].name);
+        if (w <= 0 || (size_t)w >= sizeof(g_mp.paths[0])) continue;
+        music_clean_title(st->music_files[i].name, g_mp.names[g_mp.count], sizeof(g_mp.names[0]));
+        g_mp.count++;
+    }
+    if (g_mp.count > 0) {
+        g_mp.idx = sel_track;
+        g_mp.playing = 1;
+        g_mp.paused = 0;
+        g_mp.elapsed_sec = 0;
+        copy_str(g_mp.codec, sizeof(g_mp.codec), "AUDIO");
+        g_mp.rate = 48000;
+        g_mp.bits = 16;
+    }
+    pthread_mutex_unlock(&g_mp_mtx);
+
+    if (g_mp.count > 0) {
+        if (pthread_create(&g_mp_thread, NULL, music_player_thread_fn, NULL) == 0) {
+            g_mp_thread_started = 1;
+        }
+    }
+}
+
+static void mp_sync_to_app(app_t *st) {
+    if (st->offline_mock) return;
+    pthread_mutex_lock(&g_mp_mtx);
+    st->mp_playing = g_mp.playing;
+    st->mp_paused = g_mp.paused;
+    st->mp_track_idx = g_mp.idx;
+    st->mp_track_count = g_mp.count;
+    st->mp_rate = g_mp.rate;
+    st->mp_bits = g_mp.bits;
+    st->mp_dur_sec = g_mp.dur_sec;
+    st->mp_elapsed_sec = g_mp.elapsed_sec;
+    copy_str(st->mp_folder, sizeof(st->mp_folder), g_mp.folder);
+    copy_str(st->mp_codec, sizeof(st->mp_codec), g_mp.codec);
+    if (g_mp.count > 0 && g_mp.idx >= 0 && g_mp.idx < g_mp.count) {
+        copy_str(st->mp_title, sizeof(st->mp_title), g_mp.names[g_mp.idx]);
+    }
+    pthread_mutex_unlock(&g_mp_mtx);
+}
+
+static void mp_toggle_pause(app_t *st) {
+    pthread_mutex_lock(&g_mp_mtx);
+    if (g_mp.playing) {
+        g_mp.paused ^= 1;
+        int p = g_mp.paused;
+        pthread_mutex_unlock(&g_mp_mtx);
+        ultraos_audio_music_set_paused(p);
+        st->mp_paused = p;
+        return;
+    }
+    pthread_mutex_unlock(&g_mp_mtx);
+}
+
+static void mp_step_track(int delta) {
+    pthread_mutex_lock(&g_mp_mtx);
+    if (g_mp.playing && g_mp.count > 0) {
+        g_mp.track_change_idx = (g_mp.idx + delta + g_mp.count) % g_mp.count;
+        g_mp.track_change_req = 1;
+        g_mp.paused = 0;
+        mp_kill_decoder_locked();
+        pthread_mutex_unlock(&g_mp_mtx);
+        ultraos_audio_music_set_paused(0);
+        return;
+    }
+    pthread_mutex_unlock(&g_mp_mtx);
+}
+
+static void mp_seek_delta(int delta_sec) {
+    pthread_mutex_lock(&g_mp_mtx);
+    if (g_mp.playing) {
+        int tgt = g_mp.elapsed_sec + delta_sec;
+        if (tgt < 0) tgt = 0;
+        if (g_mp.dur_sec > 0 && tgt > g_mp.dur_sec - 1) tgt = g_mp.dur_sec - 1;
+        g_mp.seek_target = tgt;
+        g_mp.seek_req = 1;
+        mp_kill_decoder_locked();
+    }
+    pthread_mutex_unlock(&g_mp_mtx);
+}
+
+/* ---------------- Telemetria, Wi-Fi, OTA e RetroAchievements ---------------- */
+
+static void refresh_ra_status(app_t *st) {
+    if (st->offline_mock) return;
+    FILE *fp = fopen("/data/ultraos-ra.cfg", "r");
+    st->ra_logged = 0;
+    st->ra_user[0] = '\0';
+    copy_str(st->ra_score, sizeof(st->ra_score), "0");
+    copy_str(st->ra_soft_score, sizeof(st->ra_soft_score), "0");
+    copy_str(st->ra_msg, sizeof(st->ra_msg), "Desconectado");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (strncmp(line, "RA_LOGGED=", 10) == 0) st->ra_logged = atoi(line + 10) ? 1 : 0;
+        else if (strncmp(line, "RA_USER=", 8) == 0) copy_str(st->ra_user, sizeof(st->ra_user), line + 8);
+        else if (strncmp(line, "RA_SCORE=", 9) == 0) copy_str(st->ra_score, sizeof(st->ra_score), line + 9);
+        else if (strncmp(line, "RA_SOFTCORE_SCORE=", 18) == 0) copy_str(st->ra_soft_score, sizeof(st->ra_soft_score), line + 18);
+        else if (strncmp(line, "RA_MSG=", 7) == 0) copy_str(st->ra_msg, sizeof(st->ra_msg), line + 7);
+    }
+    fclose(fp);
+}
 
 static void trim_crlf(char *s) {
     size_t l = strlen(s);
@@ -1651,6 +2278,11 @@ static void poll_bg_task(app_t *st) {
         refresh_ota_status(st);
         ultraos_audio_play(ok ? SFX_CHIME : SFX_BACK);
         show_toast(st, st->ota_msg[0] ? st->ota_msg : (ok ? "Operação OTA concluída" : "Erro no OTA"), 3.0);
+    } else if (kind == BG_RA_LOGIN || kind == BG_RA_PROFILE || kind == BG_RA_LOGOUT) {
+        refresh_ra_status(st);
+        if (kind == BG_RA_LOGIN) st->ra_pending_pass[0] = '\0';
+        ultraos_audio_play(ok ? SFX_CHIME : SFX_BACK);
+        show_toast(st, st->ra_msg[0] ? st->ra_msg : (ok ? "RetroAchievements atualizado" : "Falha no login RA"), 2.8);
     }
 }
 
@@ -1661,6 +2293,7 @@ static void refresh_telemetry(app_t *st) {
     }
     refresh_wifi_status(st);
     refresh_ota_status(st);
+    refresh_ra_status(st);
 
     if (st->offline_mock) {
         st->temp_mc = 34200;
@@ -1850,40 +2483,53 @@ static void draw_psp_waves(uint32_t *dst, double t, int wave_mode, float boost) 
 static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float peak) {
     /* Modulo 1: placa metalica ULTRAOS ja pre-renderizada em g_bg */
 
-    /* Modulo 2: Barra espectral LED flat brilhante (paleta exata do mockup, sem efeito vidro) */
+    /* Modulo 2: Barra espectral LED flat brilhante (reativa ao audio quando tocando musica) */
     const uint32_t spec[8] = {
         RGB(164, 243, 255), RGB(78, 204, 210),  RGB(108, 253, 245), RGB(128, 254, 226),
         RGB(253, 252, 144), RGB(255, 181, 138), RGB(246, 158, 252), RGB(152, 146, 244)
     };
+    float bands[8] = {0};
+    ultraos_audio_get_bands(bands);
+    int music_live = (st->mp_playing && !st->mp_paused);
     for (int i = 0; i < 8; i++) {
         int sx = 423 + i * 31;
         float wave = 0.5f + 0.5f * sinf((float)t * 3.8f + (float)i * 0.72f);
-        int bright = (int)(215.0f + wave * 24.0f + peak * 32.0f);
+        float energy = music_live ? (0.28f + bands[i] * 0.72f) : (0.85f + wave * 0.15f);
+        int bright = (int)(175.0f + energy * 80.0f + peak * 18.0f);
         if (bright > 255) bright = 255;
-        int glow_a = 38 + (int)(wave * 10.0f + peak * 8.0f);
-        if (glow_a > 54) glow_a = 54;
+        int glow_a = 30 + (int)(energy * 26.0f + peak * 8.0f);
+        if (glow_a > 58) glow_a = 58;
+        int bh = music_live ? (int)(26.0f + bands[i] * 38.0f) : 64;
+        if (bh < 20) bh = 20;
+        if (bh > 64) bh = 64;
+        int by = 48 + (64 - bh);
         /* Bloom luminoso suave externo + segmento flat retroiluminado (sem faixa branca de vidro) */
-        fill_round_rect_alpha(dst, sx - 4, 44, 37, 72, 6, spec[i], glow_a);
+        fill_round_rect_alpha(dst, sx - 4, by - 4, 37, bh + 8, 6, spec[i], glow_a);
         if (i == 0 || i == 7) {
-            fill_round_rect_alpha(dst, sx, 48, 29, 64, 3, spec[i], bright);
-            if (i == 0) fill_rect_alpha(dst, sx + 22, 48, 7, 64, spec[i], bright);
-            else fill_rect_alpha(dst, sx, 48, 7, 64, spec[i], bright);
+            fill_round_rect_alpha(dst, sx, by, 29, bh, 3, spec[i], bright);
+            if (i == 0 && bh >= 48) fill_rect_alpha(dst, sx + 22, by, 7, bh, spec[i], bright);
+            else if (i == 7 && bh >= 48) fill_rect_alpha(dst, sx, by, 7, bh, spec[i], bright);
         } else {
-            fill_rect_alpha(dst, sx, 48, 29, 64, spec[i], bright);
+            fill_rect_alpha(dst, sx, by, 29, bh, spec[i], bright);
         }
     }
 
-    /* Modulo 3: OLED termico (digitos maiores 52px + unidade °C menor 36px acima da escala vernier) */
-    char num_buf[24];
-    snprintf(num_buf, sizeof(num_buf), "%.1f", (double)st->temp_mc / 1000.0);
-    const char *unit_s = "°C";
-    int w_num = measure_utf8(&UF_OLED, num_buf);
-    int w_unit = measure_utf8(&UF_OLED_SM, unit_s);
-    int tx = 733 + (322 - (w_num + w_unit + 2)) / 2;
-    int ty_num = 34;
-    int ty_unit = ty_num + UF_OLED.ascent - UF_OLED_SM.ascent - 2;
-    draw_utf8_glow(dst, &UF_OLED, tx, ty_num, num_buf, RGB(186, 238, 222), 95);
-    draw_utf8_glow(dst, &UF_OLED_SM, tx + w_num + 2, ty_unit, unit_s, RGB(168, 228, 212), 85);
+    /* Modulo 3: OLED termico (ou identificador ES9018K2M limpo na tela do Player Hi-Fi) */
+    if (st->view == VIEW_MUSIC_PLAYER) {
+        draw_recess_panel(dst, 726, 22, 336, 116);
+        draw_utf8_centered_glow(dst, &UF_MD, 733, 30, 322, 100, "ES9018K2M", RGB(186, 238, 222), 95);
+    } else {
+        char num_buf[24];
+        snprintf(num_buf, sizeof(num_buf), "%.1f", (double)st->temp_mc / 1000.0);
+        const char *unit_s = "°C";
+        int w_num = measure_utf8(&UF_OLED, num_buf);
+        int w_unit = measure_utf8(&UF_OLED_SM, unit_s);
+        int tx = 733 + (322 - (w_num + w_unit + 2)) / 2;
+        int ty_num = 34;
+        int ty_unit = ty_num + UF_OLED.ascent - UF_OLED_SM.ascent - 2;
+        draw_utf8_glow(dst, &UF_OLED, tx, ty_num, num_buf, RGB(186, 238, 222), 95);
+        draw_utf8_glow(dst, &UF_OLED_SM, tx + w_num + 2, ty_unit, unit_s, RGB(168, 228, 212), 85);
+    }
 
     /* Modulo 4: Wi-Fi, Icone dinamico de Bateria (sem %) e Relogio */
     int is_conn = (strcmp(st->wifi_state, "CONNECTED") == 0);
@@ -2171,7 +2817,7 @@ static const char *perf_mode_label(int m) {
     return "Equil.";
 }
 
-#define SYS_COUNT 12
+#define SYS_COUNT 13
 static const char *SYS_LABELS[SYS_COUNT] = {
     "Wi-Fi",
     "Atualização OTA",
@@ -2181,6 +2827,7 @@ static const char *SYS_LABELS[SYS_COUNT] = {
     "Ondas PSP no Fundo",
     "Perfil de Desempenho",
     "Testar Áudio DAC (PS5 SFX)",
+    "Abrir RetroArch",
     "Diagnóstico & Controles",
     "Suspender (Deep Sleep)",
     "Reiniciar Sistema",
@@ -2239,7 +2886,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         } else {
             snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", st->rom_count, pdir);
         }
-        draw_showcase_art(dst, fx, fy, fw, fh, plat_idx, p->badge, sub, p->accent);
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, p->badge, sub, p->accent);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, active_core_label(p), active_core_runtime(p));
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
@@ -2265,13 +2912,14 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_utf8_ellipsis_shadow(dst, &UF_LG, rx + 40, ry + 32, rw - 80, p->name, RGB(242, 246, 250));
         char sub[128];
         snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", p->count, platform_dir_name(p));
-        draw_showcase_art(dst, fx, fy, fw, fh, cur_sel, p->badge, sub, p->accent);
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, p->badge, sub, p->accent);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, active_core_label(p), active_core_runtime(p));
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
         draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
                                   p->is_pico8 ? "PICO-8 integrado · .p8 / .p8.png"
-                                              : "RetroAchievements online em 0.5",
+                                              : (st->ra_logged ? "RetroAchievements conectado"
+                                                               : "Faça login em Conquistas"),
                                   RGB(190, 198, 208));
         draw_led_meter(dst, fx, ly_bar, fw, 24, p->count > 0 ? 12 : 4);
     } else if (st->cat == CAT_PORTS) {
@@ -2286,7 +2934,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         }
         draw_utf8_shadow(dst, &UF_LG, rx + 40, ry + 32, "Ports & PortMaster", RGB(242, 246, 250), 165);
         draw_showcase_art(dst, fx, fy, fw, fh, -1, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222));
-        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "AARCH64 · ARMHF", "EM 0.5");
+        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "AARCH64 · ARMHF", "EM BREVE");
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
         draw_utf8_shadow(dst, &UF_REG, fx, ly_cap, "Itens detectados no cartão:", RGB(190, 198, 208), 150);
@@ -2294,46 +2942,129 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
     } else if (st->cat == CAT_MUSICA) {
         int cur_sel = st->sel[CAT_MUSICA];
         int scr = st->scroll[CAT_MUSICA];
-        for (int vi = 0; vi < visible; vi++) {
-            int idx = scr + vi;
-            if (idx >= st->music_count) break;
-            draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
-                          st->music_files[idx].name, idx == 0 ? "DAC" : "HI-FI",
-                          (idx == cur_sel), RGB(255, 159, 67));
+        if (st->music_count == 0) {
+            draw_list_row(dst, lx, ly, lw, rh, "Pasta vazia no microSD", "0", 1, RGB(255, 159, 67));
+            char hint[320];
+            if (st->music_subpath[0]) snprintf(hint, sizeof(hint), "Pasta: /music/%s/", st->music_subpath);
+            else copy_str(hint, sizeof(hint), "Copie pastas e álbuns em /music/");
+            draw_utf8_ellipsis_shadow(dst, &UF_MD, lx + 46, ly + 140, lw - 80, hint, RGB(164, 178, 194));
+        } else {
+            for (int vi = 0; vi < visible; vi++) {
+                int idx = scr + vi;
+                if (idx >= st->music_count) break;
+                const file_item_t *it = &st->music_files[idx];
+                char badge[16];
+                char disp[MAX_NAME];
+                if (it->is_dir) {
+                    copy_str(badge, sizeof(badge), "DIR");
+                    copy_str(disp, sizeof(disp), it->name);
+                } else {
+                    music_ext_upper(it->name, badge, sizeof(badge));
+                    music_clean_title(it->name, disp, sizeof(disp));
+                }
+                draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                              disp, badge, (idx == cur_sel),
+                              it->is_dir ? RGB(250, 204, 21) : RGB(255, 159, 67));
+            }
         }
-        draw_utf8_shadow(dst, &UF_LG, rx + 40, ry + 32, "DAC Hi-Fi ESS ES9018K2M", RGB(242, 246, 250), 165);
-        draw_showcase_art(dst, fx, fy, fw, fh, -1, "ES9018", st->audio_info, RGB(255, 159, 67));
-        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "ALSA DIRETO · 48 KHZ", "BIT-PERFECT");
+        const char *hdr = st->music_subpath[0] ? st->music_subpath : "Música — /music/";
+        draw_utf8_ellipsis_shadow(dst, &UF_LG, rx + 40, ry + 32, rw - 80, hdr, RGB(242, 246, 250));
+        char sub[320];
+        if (st->mp_playing && st->mp_title[0]) {
+            snprintf(sub, sizeof(sub), "%s · %.40s", st->mp_paused ? "Pausado" : "Tocando", st->mp_title);
+        } else if (st->music_subpath[0]) {
+            snprintf(sub, sizeof(sub), "%d item(ns) · /music/%s/", st->music_count, st->music_subpath);
+        } else {
+            snprintf(sub, sizeof(sub), "%d pasta(s)/faixa(s) na raiz", st->music_count);
+        }
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, "HI-FI", sub, RGB(255, 159, 67));
+        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "ES9018K2M · ALSA", "48 KHZ");
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
-        char vline[64];
-        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em 0.5", st->cfg.volume_pct);
-        draw_utf8_shadow(dst, &UF_REG, fx, ly_cap, vline, RGB(190, 198, 208), 150);
+        char vline[96];
+        if (st->mp_playing) {
+            snprintf(vline, sizeof(vline), "[A] Abrir · [X] Player · Vol %d%%", st->cfg.volume_pct);
+        } else {
+            snprintf(vline, sizeof(vline), "FLAC · WAV · MP3 · OGG · Vol %d%%", st->cfg.volume_pct);
+        }
+        draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw, vline, RGB(190, 198, 208));
         draw_led_meter(dst, fx, ly_bar, fw, 24, (st->cfg.volume_pct * 24 + 50) / 100);
     } else if (st->cat == CAT_CONQUISTAS) {
         int cur_sel = st->sel[CAT_CONQUISTAS];
-        draw_list_row(dst, lx, ly, lw, rh,
-                      "Modo RetroAchievements",
-                      st->cfg.ra_mode ? "Hardcore" : "Softcore",
-                      cur_sel == 0, RGB(250, 204, 21));
-        draw_list_row(dst, lx, ly + (rh + gap), lw, rh,
-                      "Conta & Sincronização",
-                      "Em 0.5",
-                      cur_sel == 1, RGB(155, 107, 255));
-        draw_utf8_shadow(dst, &UF_LG, rx + 40, ry + 32, "RetroAchievements", RGB(242, 246, 250), 165);
-        draw_showcase_art(dst, fx, fy, fw, fh, -1,
-                          st->cfg.ra_mode ? "HARD" : "SOFT",
-                          "Login e conquistas online em 0.5",
-                          RGB(250, 204, 21));
-        draw_oled_spec_pill(dst, fx, py_pill, fw, 74,
-                            st->cfg.ra_mode ? "MODO: HARDCORE" : "MODO: SOFTCORE", "MICROSD");
-        fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
-        fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
-        draw_utf8_shadow(dst, &UF_REG, fx, ly_cap,
-                         (strcmp(st->wifi_state, "CONNECTED") == 0) ? "Wi-Fi conectado · sync RA em 0.5"
-                                                                    : "Conecte o Wi-Fi em Sistema → Wi-Fi",
-                         RGB(190, 198, 208), 150);
-        draw_led_meter(dst, fx, ly_bar, fw, 24, st->cfg.ra_mode ? 18 : 10);
+        if (st->ra_logged) {
+            draw_list_row(dst, lx, ly + 0 * (rh + gap), lw, rh,
+                          "Modo RetroAchievements",
+                          st->cfg.ra_mode ? "HARDCORE" : "SOFTCORE",
+                          cur_sel == 0, RGB(250, 204, 21));
+            draw_list_row(dst, lx, ly + 1 * (rh + gap), lw, rh,
+                          "Atualizar Perfil",
+                          (st->bg_kind == BG_RA_PROFILE) ? "..." : "SYNC",
+                          cur_sel == 1, RGB(74, 222, 222));
+            draw_list_row(dst, lx, ly + 2 * (rh + gap), lw, rh,
+                          "Desconectar Conta",
+                          "SAIR",
+                          cur_sel == 2, RGB(244, 114, 182));
+
+            draw_utf8_ellipsis_shadow(dst, &UF_LG, rx + 40, ry + 32, rw - 80,
+                                      st->ra_user[0] ? st->ra_user : "RetroAchievements",
+                                      RGB(242, 246, 250));
+            char sub[128];
+            snprintf(sub, sizeof(sub), "Hardcore: %s pts · Softcore: %s pts",
+                     st->ra_score[0] ? st->ra_score : "0",
+                     st->ra_soft_score[0] ? st->ra_soft_score : "0");
+            draw_showcase_art(dst, fx, fy, fw, fh, -1, "RA", sub, RGB(250, 204, 21));
+            draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "CONECTADO",
+                                st->cfg.ra_mode ? "HARDCORE" : "SOFTCORE");
+            fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
+            fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
+            draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
+                                      st->ra_msg[0] ? st->ra_msg : "Credenciais ativas no RetroArch",
+                                      RGB(190, 198, 208));
+            draw_led_meter(dst, fx, ly_bar, fw, 24, st->cfg.ra_mode ? 22 : 14);
+        } else {
+            char user_val[32];
+            char pass_val[24];
+            if (st->ra_pending_user[0]) {
+                copy_str(user_val, sizeof(user_val), st->ra_pending_user);
+            } else {
+                copy_str(user_val, sizeof(user_val), "DIGITAR");
+            }
+            if (st->ra_pending_pass[0]) {
+                size_t pl = strlen(st->ra_pending_pass);
+                if (pl > 10) pl = 10;
+                memset(pass_val, '*', pl);
+                pass_val[pl] = '\0';
+            } else {
+                copy_str(pass_val, sizeof(pass_val), "DIGITAR");
+            }
+            draw_list_row(dst, lx, ly + 0 * (rh + gap), lw, rh,
+                          "Usuário", user_val, cur_sel == 0, RGB(74, 222, 222));
+            draw_list_row(dst, lx, ly + 1 * (rh + gap), lw, rh,
+                          "Senha", pass_val, cur_sel == 1, RGB(74, 222, 222));
+            draw_list_row(dst, lx, ly + 2 * (rh + gap), lw, rh,
+                          (st->bg_kind == BG_RA_LOGIN) ? "Conectando..." : "Conectar Conta",
+                          (st->bg_kind == BG_RA_LOGIN) ? "..." : "LOGIN",
+                          cur_sel == 2, RGB(110, 247, 178));
+            draw_list_row(dst, lx, ly + 3 * (rh + gap), lw, rh,
+                          "Modo RetroAchievements",
+                          st->cfg.ra_mode ? "HARDCORE" : "SOFTCORE",
+                          cur_sel == 3, RGB(250, 204, 21));
+
+            draw_utf8_shadow(dst, &UF_LG, rx + 40, ry + 32, "RetroAchievements", RGB(242, 246, 250), 165);
+            draw_showcase_art(dst, fx, fy, fw, fh, -1, "RA",
+                              st->ra_msg[0] ? st->ra_msg : "Insira usuário e senha para conectar",
+                              RGB(250, 204, 21));
+            draw_oled_spec_pill(dst, fx, py_pill, fw, 74,
+                                (strcmp(st->wifi_state, "CONNECTED") == 0) ? "WI-FI PRONTO" : "SEM WI-FI",
+                                "DESCONECTADO");
+            fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
+            fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
+            draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
+                                      "Apenas o token oficial é salvo no SD",
+                                      RGB(190, 198, 208));
+            draw_led_meter(dst, fx, ly_bar, fw, 24,
+                           (st->ra_pending_user[0] ? 8 : 0) + (st->ra_pending_pass[0] ? 8 : 0));
+        }
     } else {
         /* CAT_SISTEMA */
         int cur_sel = st->sel[CAT_SISTEMA];
@@ -2365,13 +3096,14 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             case 6: copy_str(val, sizeof(val), perf_mode_label(st->cfg.perf_mode)); break;
             case 7: copy_str(val, sizeof(val), "TOCAR"); break;
             case 8: copy_str(val, sizeof(val), "ABRIR"); break;
-            case 9: copy_str(val, sizeof(val), "MEM"); break;
-            case 10: copy_str(val, sizeof(val), "REBOOT"); break;
-            case 11: copy_str(val, sizeof(val), "OFF"); break;
+            case 9: copy_str(val, sizeof(val), "ABRIR"); break;
+            case 10: copy_str(val, sizeof(val), "MEM"); break;
+            case 11: copy_str(val, sizeof(val), "REBOOT"); break;
+            case 12: copy_str(val, sizeof(val), "OFF"); break;
             default: break;
             }
-            uint32_t acc = (idx == 11) ? RGB(244, 114, 182)
-                         : ((idx == 10 || idx == 9) ? RGB(255, 159, 67)
+            uint32_t acc = (idx == 12) ? RGB(244, 114, 182)
+                         : ((idx == 11 || idx == 10) ? RGB(255, 159, 67)
                          : ((idx == 1 && strcmp(st->ota_state, "AVAILABLE") == 0) ? RGB(110, 247, 178)
                          : RGB(74, 222, 222)));
             draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
@@ -2457,20 +3189,28 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             acc = RGB(155, 107, 255);
             break;
         case 8:
+            big = "RA";
+            copy_str(sub, sizeof(sub), "Configurar RetroArch manualmente");
+            copy_str(oled_l, sizeof(oled_l), "XMB · SCALE 0.75");
+            copy_str(oled_r, sizeof(oled_r), "[A] ABRIR");
+            meter = 18;
+            acc = RGB(74, 222, 222);
+            break;
+        case 9:
             big = "DIAG";
             copy_str(sub, sizeof(sub), "eMMC RO · /stock · Botões + TMR");
             snprintf(oled_l, sizeof(oled_l), "EMMC ESCRITAS: %s", st->emmc_wr);
             copy_str(oled_r, sizeof(oled_r), "RO");
             meter = (strcmp(st->emmc_wr, "0") == 0) ? 24 : 12;
             break;
-        case 9:
+        case 10:
             big = "SLEEP";
             copy_str(sub, sizeof(sub), "Suspensão profunda + restore DAC");
             copy_str(oled_l, sizeof(oled_l), "POWER CURTO OU [A]");
             meter = 14;
             acc = RGB(255, 159, 67);
             break;
-        case 10:
+        case 11:
             big = "BOOT";
             copy_str(sub, sizeof(sub), "Sync FAT32 + reinício limpo");
             copy_str(oled_l, sizeof(oled_l), "ATALHO: SEL+STA (1S)");
@@ -2909,6 +3649,275 @@ static void draw_quick_menu(uint32_t *dst, const app_t *st) {
     }
 }
 
+static void fmt_mmss(int sec, char *buf, size_t sz) {
+    if (sec < 0) sec = 0;
+    int m = sec / 60;
+    int s = sec % 60;
+    snprintf(buf, sz, "%02d:%02d", m, s);
+}
+
+static void draw_thick_line_aa(uint32_t *dst, int x0, int y0, int x1, int y1, uint32_t col, int alpha, int radius) {
+    int dx = abs(x1 - x0);
+    int dy = abs(y1 - y0);
+    int steps = (dx > dy) ? dx : dy;
+    if (steps <= 0) steps = 1;
+    uint8_t cr = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t cg = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t cb = (uint8_t)(col & 0xFFu);
+    for (int i = 0; i <= steps; i++) {
+        int px = x0 + ((x1 - x0) * i) / steps;
+        int py = y0 + ((y1 - y0) * i) / steps;
+        for (int oy = -radius; oy <= radius; oy++) {
+            int yy = py + oy;
+            if ((unsigned)yy >= LH) continue;
+            uint32_t *row = dst + (size_t)yy * LW;
+            for (int ox = -radius; ox <= radius; ox++) {
+                int xx = px + ox;
+                if ((unsigned)xx >= LW) continue;
+                int d2 = ox * ox + oy * oy;
+                if (d2 > radius * radius + 1) continue;
+                int a = alpha;
+                if (d2 >= radius * radius) a = alpha / 2;
+                row[xx] = blend_px(row[xx], cr, cg, cb, a);
+            }
+        }
+    }
+}
+
+static void draw_music_player_view(uint32_t *dst, const app_t *st, double t, float peak) {
+    /* 1. Moldura quadrada anodizada 18px com cantoneiras aparafusadas e arte orbital holografica */
+    const int ax = 68, ay = 186, asz = 456;
+    const int ix = ax + 18, iy = ay + 18, iw = asz - 36, ih = asz - 36;
+    const int cx = ix + iw / 2, cy = iy + ih / 2;
+
+    for (int py = iy; py < iy + ih; py++) {
+        int dy = py - cy;
+        uint32_t *row = dst + (size_t)py * LW;
+        for (int px = ix; px < ix + iw; px++) {
+            int dx = px - cx;
+            float r2 = (float)(dx * dx + dy * dy);
+            float spot = expf(-r2 / 36000.0f);
+            int r = 18 + (int)(spot * 22.0f);
+            int g = 22 + (int)(spot * 30.0f);
+            int b = 28 + (int)(spot * 40.0f);
+            row[px] = RGB(r, g, b);
+        }
+    }
+
+    float pulse = (st->mp_playing && !st->mp_paused) ? (1.0f + peak * 0.08f) : 1.0f;
+    float rot = (st->mp_playing && !st->mp_paused) ? (float)t * 0.65f : 0.25f;
+    const float radii[3] = { 134.0f * pulse, 108.0f * pulse, 78.0f * pulse };
+    for (int ring = 0; ring < 3; ring++) {
+        float rad = radii[ring];
+        int ppx = cx + (int)rad, ppy = cy;
+        for (int deg = 2; deg <= 360; deg += 2) {
+            float a = ((float)deg * (float)M_PI) / 180.0f;
+            float ex = cosf(a) * rad;
+            float ey = sinf(a) * rad;
+            float k = 0.5f + 0.5f * cosf(a - rot - (float)ring * 1.1f);
+            uint32_t col;
+            if (k < 0.5f) {
+                float u = k * 2.0f;
+                col = RGB((int)(74 * (1 - u) + 255 * u),
+                          (int)(222 * (1 - u) + 159 * u),
+                          (int)(222 * (1 - u) + 67 * u));
+            } else {
+                float u = (k - 0.5f) * 2.0f;
+                col = RGB((int)(255 * (1 - u) + 155 * u),
+                          (int)(159 * (1 - u) + 107 * u),
+                          (int)(67 * (1 - u) + 255 * u));
+            }
+            int px = cx + (int)ex;
+            int py = cy + (int)ey;
+            draw_thick_line_aa(dst, ppx, ppy, px, py, col, (ring == 0) ? 28 : 20, 5);
+            draw_thick_line_aa(dst, ppx, ppy, px, py, col, (ring == 0) ? 235 : 195, 1);
+            ppx = px;
+            ppy = py;
+        }
+    }
+    /* Anel orbital inclinado continuo */
+    {
+        float lx0 = 172.0f * pulse, ly0 = 0.0f;
+        int ppx = cx + (int)(lx0 * cosf(-0.22f) - ly0 * sinf(-0.22f));
+        int ppy = cy + (int)(lx0 * sinf(-0.22f) + ly0 * cosf(-0.22f));
+        for (int deg = 2; deg <= 360; deg += 2) {
+            float a = ((float)deg * (float)M_PI) / 180.0f;
+            float lx = cosf(a) * (172.0f * pulse);
+            float ly = sinf(a) * (42.0f * pulse);
+            float rx = lx * cosf(-0.22f) - ly * sinf(-0.22f);
+            float ry = lx * sinf(-0.22f) + ly * cosf(-0.22f);
+            float u = 0.5f + 0.5f * sinf(a + rot * 0.5f);
+            uint32_t col = RGB((int)(96 * (1 - u) + 255 * u),
+                               (int)(230 * (1 - u) + 168 * u),
+                               (int)(238 * (1 - u) + 112 * u));
+            int px = cx + (int)rx;
+            int py = cy + (int)ry;
+            draw_thick_line_aa(dst, ppx, ppy, px, py, col, 24, 3);
+            draw_thick_line_aa(dst, ppx, ppy, px, py, col, 225, 1);
+            ppx = px;
+            ppy = py;
+        }
+    }
+
+    draw_showcase_frame(dst, ax, ay, asz, asz);
+    blit_rgba_alpha(dst, ax - 6, ay - 6, ui_spr_u32(UI_OFF_BOLT[0]), UI_BOLT_SZ, UI_BOLT_SZ, 255, 0, 0);
+    blit_rgba_alpha(dst, ax + asz - UI_BOLT_SZ + 6, ay - 6, ui_spr_u32(UI_OFF_BOLT[1]), UI_BOLT_SZ, UI_BOLT_SZ, 255, 0, 0);
+    blit_rgba_alpha(dst, ax - 6, ay + asz - UI_BOLT_SZ + 6, ui_spr_u32(UI_OFF_BOLT[2]), UI_BOLT_SZ, UI_BOLT_SZ, 255, 0, 0);
+    blit_rgba_alpha(dst, ax + asz - UI_BOLT_SZ + 6, ay + asz - UI_BOLT_SZ + 6, ui_spr_u32(UI_OFF_BOLT[3]), UI_BOLT_SZ, UI_BOLT_SZ, 255, 0, 0);
+
+    /* 2. Titulo, pasta, metadados e badges estilo mockup */
+    const int tx = 578, tw = 954;
+    const char *title = st->mp_title[0] ? st->mp_title : "Sem faixa carregada";
+    const char *folder = st->mp_folder[0] ? st->mp_folder : "music";
+    draw_utf8_ellipsis_shadow(dst, &UF_XL, tx, 214, tw, title, RGB(244, 248, 252));
+    draw_utf8_ellipsis_shadow(dst, &UF_LG, tx, 286, tw, folder, RGB(108, 226, 232));
+
+    char subline[320];
+    snprintf(subline, sizeof(subline), "Faixa %02d / %02d · /music/%s/",
+             st->mp_track_count > 0 ? (st->mp_track_idx + 1) : 0,
+             st->mp_track_count,
+             st->music_subpath[0] ? st->music_subpath : "");
+    draw_utf8_ellipsis_shadow(dst, &UF_REG, tx, 344, tw, subline, RGB(172, 182, 194));
+
+    char pill1[64];
+    int khz = (st->mp_rate > 0) ? (st->mp_rate / 1000) : 48;
+    snprintf(pill1, sizeof(pill1), "%s %d-BIT / %d KHZ",
+             st->mp_codec[0] ? st->mp_codec : "AUDIO",
+             st->mp_bits > 0 ? st->mp_bits : 16, khz);
+    int p1w = measure_utf8(&UF_SM, pill1) + 46;
+    draw_recess_panel(dst, tx, 412, p1w, 54);
+    draw_utf8_centered_glow(dst, &UF_SM, tx, 412, p1w, 54, pill1, RGB(144, 236, 212), 45);
+
+    const char *pill2 = "BIT-PERFECT";
+    int p2w = measure_utf8(&UF_SM, pill2) + 46;
+    draw_recess_panel(dst, tx, 482, p2w, 54);
+    draw_round_border(dst, tx + 2, 484, p2w - 4, 50, 10, 2, RGB(245, 168, 76), 150);
+    draw_utf8_centered_glow(dst, &UF_SM, tx, 482, p2w, 54, pill2, RGB(255, 192, 114), 50);
+
+    char pill3[96];
+    snprintf(pill3, sizeof(pill3), "ES9018K2M · %s · VOL %d%%",
+             st->mp_paused ? "PAUSADO" : (st->mp_playing ? "TOCANDO" : "PARADO"),
+             st->cfg.volume_pct);
+    int p3w = measure_utf8(&UF_SM, pill3) + 46;
+    draw_recess_panel(dst, tx, 552, p3w, 54);
+    draw_utf8_centered_shadow(dst, &UF_SM, tx, 552, p3w, 54, pill3, RGB(214, 224, 234));
+
+    /* 3. Osciloscopio amplo rebaixado com grade e duas ondas vivas */
+    const int ox = 68, oy = 716, ow = 1464, oh = 296;
+    draw_recess_panel(dst, ox, oy, ow, oh);
+    const int oix = ox + 12, oiy = oy + 12, oiw = ow - 24, oih = oh - 24;
+    const int ocy = oiy + oih / 2;
+
+    for (int gx = oix + 90; gx < oix + oiw; gx += 90) {
+        fill_rect_alpha(dst, gx, oiy, 1, oih, RGB(92, 112, 128), 46);
+    }
+    for (int gy = oiy + 45; gy < oiy + oih; gy += 45) {
+        fill_rect_alpha(dst, oix, gy, oiw, 1, RGB(92, 112, 128), 42);
+    }
+    fill_rect_alpha(dst, oix, ocy, oiw, 1, RGB(148, 178, 196), 88);
+
+    float wl[128], wr[128];
+    ultraos_audio_get_waveform(wl, wr, 128);
+    float max_w = 0.0f;
+    for (int i = 0; i < 128; i++) {
+        float a = fabsf(wl[i]); if (a > max_w) max_w = a;
+        float b = fabsf(wr[i]); if (b > max_w) max_w = b;
+    }
+    int synth_demo = (max_w < 0.005f && st->mp_playing && !st->mp_paused);
+
+    int prev_lx = oix, prev_ly = ocy, prev_rx = oix, prev_ry = ocy;
+    for (int i = 0; i < 128; i++) {
+        float u = (float)i / 127.0f;
+        float sl, sr;
+        if (synth_demo) {
+            sl = 0.56f * sinf(u * 12.6f - (float)t * 3.0f) + 0.14f * sinf(u * 25.0f + (float)t * 1.8f);
+            sr = 0.52f * sinf(u * 11.2f - (float)t * 2.4f + 1.4f);
+        } else {
+            sl = wl[i] * 1.65f;
+            sr = wr[i] * 1.65f;
+        }
+        if (sl > 0.92f) sl = 0.92f;
+        if (sl < -0.92f) sl = -0.92f;
+        if (sr > 0.92f) sr = 0.92f;
+        if (sr < -0.92f) sr = -0.92f;
+        int px = oix + (int)(u * (float)(oiw - 1));
+        int pyl = ocy - (int)(sl * (float)(oih / 2 - 22));
+        int pyr = ocy - (int)(sr * (float)(oih / 2 - 22));
+        uint32_t rcol = RGB((int)(255 * (1 - u) + 155 * u),
+                            (int)(159 * (1 - u) + 107 * u),
+                            (int)(67 * (1 - u) + 255 * u));
+        if (i > 0) {
+            draw_thick_line_aa(dst, prev_lx, prev_ly, px, pyl, RGB(74, 222, 222), 50, 5);
+            draw_thick_line_aa(dst, prev_rx, prev_ry, px, pyr, rcol, 48, 5);
+            draw_thick_line_aa(dst, prev_lx, prev_ly, px, pyl, RGB(144, 246, 248), 245, 2);
+            draw_thick_line_aa(dst, prev_rx, prev_ry, px, pyr, rcol, 240, 2);
+        }
+        prev_lx = px; prev_ly = pyl;
+        prev_rx = px; prev_ry = pyr;
+    }
+
+    /* 4. Barra de progresso LED de 64 segmentos (ciano -> verde -> ambar -> violeta) */
+    const int bx = 68, by = 1068, bw = 1464, segs = 64;
+    int filled = 0;
+    if (st->mp_dur_sec > 0) {
+        filled = (st->mp_elapsed_sec * segs) / st->mp_dur_sec;
+    } else if (st->mp_playing) {
+        filled = ((int)(t * 2.0)) % (segs + 1);
+    }
+    if (filled < 0) filled = 0;
+    if (filled > segs) filled = segs;
+
+    draw_recess_panel(dst, bx, by, bw, 46);
+    int gap = 4;
+    int sw = (bw - 20 - gap * (segs - 1)) / segs;
+    int tot_w = sw * segs + gap * (segs - 1);
+    int sx0 = bx + (bw - tot_w) / 2;
+    for (int i = 0; i < segs; i++) {
+        float u = (float)i / (float)(segs - 1);
+        uint32_t col;
+        if (u < 0.35f) {
+            float k = u / 0.35f;
+            col = RGB((int)(74 * (1 - k) + 124 * k), (int)(222 * (1 - k) + 240 * k), (int)(230 * (1 - k) + 178 * k));
+        } else if (u < 0.68f) {
+            float k = (u - 0.35f) / 0.33f;
+            col = RGB((int)(124 * (1 - k) + 255 * k), (int)(240 * (1 - k) + 168 * k), (int)(178 * (1 - k) + 76 * k));
+        } else {
+            float k = (u - 0.68f) / 0.32f;
+            col = RGB((int)(255 * (1 - k) + 168 * k), (int)(168 * (1 - k) + 114 * k), (int)(76 * (1 - k) + 255 * k));
+        }
+        int sx = sx0 + i * (sw + gap);
+        if (i < filled) {
+            fill_round_rect_alpha(dst, sx, by + 10, sw, 26, 2, col, 255);
+        } else {
+            fill_round_rect_alpha(dst, sx, by + 10, sw, 26, 2, RGB(34, 38, 44), 255);
+        }
+    }
+
+    char t_el[16], t_du[16];
+    fmt_mmss(st->mp_elapsed_sec, t_el, sizeof(t_el));
+    fmt_mmss(st->mp_dur_sec, t_du, sizeof(t_du));
+    draw_utf8_shadow(dst, &UF_MONO, bx + 4, 1126, t_el, RGB(214, 224, 234), 140);
+    int dw = measure_utf8(&UF_MONO, t_du);
+    draw_utf8_shadow(dst, &UF_MONO, bx + bw - dw - 4, 1126, t_du, RGB(180, 192, 206), 140);
+
+    /* 5. Controles de transporte CNC (|<, Play/Pause com anel ciano->ambar, >|) */
+    const int pby = 1266;
+    draw_plate_panel(dst, 514, pby - 52, 146, 104);
+    draw_utf8_centered_shadow(dst, &UF_LG, 514, pby - 52, 146, 104, "|<", RGB(230, 238, 246));
+
+    draw_plate_panel(dst, 940, pby - 52, 146, 104);
+    draw_utf8_centered_shadow(dst, &UF_LG, 940, pby - 52, 146, 104, ">|", RGB(230, 238, 246));
+
+    blit_rgba_alpha(dst, 800 - UI_DIAL_SZ / 2, pby - UI_DIAL_SZ / 2,
+                    ui_spr_u32(UI_OFF_DIAL_ACTIVE), UI_DIAL_SZ, UI_DIAL_SZ, 255, 0, 0);
+    if (st->mp_paused || !st->mp_playing) {
+        draw_utf8_centered_shadow(dst, &UF_XL, 800 - 40, pby - 40, 80, 80, "▶", RGB(244, 248, 252));
+    } else {
+        fill_round_rect_alpha(dst, 800 - 20, pby - 26, 14, 52, 3, RGB(244, 248, 252), 250);
+        fill_round_rect_alpha(dst, 800 + 6,  pby - 26, 14, 52, 3, RGB(244, 248, 252), 250);
+    }
+}
+
 static void render_frame(const app_t *st, double t, float peak) {
     memcpy(g_canvas, g_bg, sizeof(g_bg));
     draw_psp_waves(g_canvas, t, st->cfg.wave_mode, st->wave_boost);
@@ -2922,6 +3931,8 @@ static void render_frame(const app_t *st, double t, float peak) {
         draw_ota_view(g_canvas, st);
     } else if (st->view == VIEW_OSK) {
         draw_osk_view(g_canvas, st);
+    } else if (st->view == VIEW_MUSIC_PLAYER) {
+        draw_music_player_view(g_canvas, st, t, peak);
     } else {
         draw_xmb_bar(g_canvas, st);
         draw_xmb_content(g_canvas, st);
@@ -3233,7 +4244,7 @@ static int current_list_count(const app_t *st) {
     if (st->cat == CAT_JOGOS) return PLATFORM_COUNT;
     if (st->cat == CAT_PORTS) return st->port_count;
     if (st->cat == CAT_MUSICA) return st->music_count;
-    if (st->cat == CAT_CONQUISTAS) return 2;
+    if (st->cat == CAT_CONQUISTAS) return st->ra_logged ? 3 : 4;
     return SYS_COUNT;
 }
 
@@ -3499,6 +4510,12 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 save_ota_token(st, st->osk_buf);
                 refresh_ota_status(st);
                 st->view = st->osk_return_view;
+            } else if (st->osk_purpose == OSK_RA_USER) {
+                copy_str(st->ra_pending_user, sizeof(st->ra_pending_user), st->osk_buf);
+                st->view = st->osk_return_view;
+            } else if (st->osk_purpose == OSK_RA_PASS) {
+                copy_str(st->ra_pending_pass, sizeof(st->ra_pending_pass), st->osk_buf);
+                st->view = st->osk_return_view;
             } else {
                 st->view = st->osk_return_view;
             }
@@ -3591,6 +4608,28 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         return;
     }
 
+    if (st->view == VIEW_MUSIC_PLAYER) {
+        if (b_edge) {
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        } else if (a_edge) {
+            mp_toggle_pause(st);
+        } else if (steps[2]) {
+            mp_step_track(-1);
+        } else if (steps[3]) {
+            mp_step_track(+1);
+        } else if (l_edge) {
+            mp_seek_delta(-10);
+        } else if (r_edge) {
+            mp_seek_delta(+10);
+        } else if (x_edge) {
+            mp_stop();
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        }
+        return;
+    }
+
     if (l_edge) { switch_category(st, -1); return; }
     if (r_edge) { switch_category(st, +1); return; }
 
@@ -3677,7 +4716,9 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         if (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] >= 2 && st->sel[CAT_SISTEMA] <= 6) {
             for (int k = 0; k < steps[2]; k++) adjust_sys_item(st, st->sel[CAT_SISTEMA], -1);
             for (int k = 0; k < steps[3]; k++) adjust_sys_item(st, st->sel[CAT_SISTEMA], 1);
-        } else if (st->cat == CAT_CONQUISTAS && st->sel[CAT_CONQUISTAS] == 0) {
+        } else if (st->cat == CAT_CONQUISTAS &&
+                   ((st->ra_logged && st->sel[CAT_CONQUISTAS] == 0) ||
+                    (!st->ra_logged && st->sel[CAT_CONQUISTAS] == 3))) {
             if ((steps[2] + steps[3]) & 1) {
                 st->cfg.ra_mode ^= 1;
                 st->cfg_dirty = 1;
@@ -3686,6 +4727,15 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         } else if (delta != 0) {
             switch_category(st, delta);
         }
+    } else if (b_edge && st->cat == CAT_MUSICA && st->music_subpath[0]) {
+        char *sl = strrchr(st->music_subpath, '/');
+        if (sl) *sl = '\0';
+        else st->music_subpath[0] = '\0';
+        scan_music_dir(st, 0);
+        ultraos_audio_play(SFX_BACK);
+    } else if (x_edge && st->cat == CAT_MUSICA && st->mp_playing) {
+        st->view = VIEW_MUSIC_PLAYER;
+        ultraos_audio_play(SFX_CONFIRM);
     } else if (y_edge && st->cat == CAT_JOGOS) {
         platform_t *p = &g_platforms[st->sel[CAT_JOGOS]];
         if (p->core_alt) {
@@ -3702,23 +4752,72 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             open_platform_roms(st, st->sel[CAT_JOGOS], 1);
         } else if (st->cat == CAT_PORTS) {
             ultraos_audio_play(SFX_CONFIRM);
-            show_toast(st, "PortMaster chega na base 0.5", 1.8);
+            show_toast(st, "PortMaster chega em versão futura", 1.8);
         } else if (st->cat == CAT_MUSICA) {
-            if (st->sel[CAT_MUSICA] == 0) {
-                ultraos_audio_play_demo();
-                show_toast(st, "Tocando demo PS5 no DAC ES9018K2M", 2.0);
+            if (st->music_count == 0) {
+                show_toast(st, "Copie pastas de música em /music/", 2.0);
             } else {
-                ultraos_audio_play(SFX_CONFIRM);
-                show_toast(st, "Player FLAC/DSD bit-perfect na 0.5", 2.0);
+                const file_item_t *it = &st->music_files[st->sel[CAT_MUSICA]];
+                if (it->is_dir) {
+                    if (st->music_subpath[0]) {
+                        size_t cl = strlen(st->music_subpath);
+                        size_t al = strlen(it->name);
+                        if (cl + 1 + al < sizeof(st->music_subpath)) {
+                            snprintf(st->music_subpath + cl, sizeof(st->music_subpath) - cl, "/%s", it->name);
+                            scan_music_dir(st, 0);
+                            ultraos_audio_play(SFX_CONFIRM);
+                        }
+                    } else {
+                        copy_str(st->music_subpath, sizeof(st->music_subpath), it->name);
+                        scan_music_dir(st, 0);
+                        ultraos_audio_play(SFX_CONFIRM);
+                    }
+                } else {
+                    mp_start_from_current_list(st, st->sel[CAT_MUSICA]);
+                    mp_sync_to_app(st);
+                    st->view = VIEW_MUSIC_PLAYER;
+                    ultraos_audio_play(SFX_CONFIRM);
+                }
             }
         } else if (st->cat == CAT_CONQUISTAS) {
-            if (st->sel[CAT_CONQUISTAS] == 0) {
-                st->cfg.ra_mode ^= 1;
-                st->cfg_dirty = 1;
-                ultraos_audio_play(SFX_CONFIRM);
+            int s = st->sel[CAT_CONQUISTAS];
+            if (st->ra_logged) {
+                if (s == 0) {
+                    st->cfg.ra_mode ^= 1;
+                    st->cfg_dirty = 1;
+                    ultraos_audio_play(SFX_CONFIRM);
+                } else if (s == 1) {
+                    ultraos_audio_play(SFX_CONFIRM);
+                    show_toast(st, "Sincronizando perfil...", 2.0);
+                    start_bg_task(st, BG_RA_PROFILE, "/usr/bin/ultraos-ra", "profile", NULL, NULL);
+                } else if (s == 2) {
+                    ultraos_audio_play(SFX_BACK);
+                    start_bg_task(st, BG_RA_LOGOUT, "/usr/bin/ultraos-ra", "logout", NULL, NULL);
+                }
             } else {
-                ultraos_audio_play(SFX_ITEM_MOVE);
-                show_toast(st, "RetroAchievements online na 0.5", 1.8);
+                if (s == 0) {
+                    ultraos_audio_play(SFX_CONFIRM);
+                    open_osk(st, OSK_RA_USER, VIEW_XMB, "Usuário RetroAchievements", st->ra_pending_user, 0);
+                } else if (s == 1) {
+                    ultraos_audio_play(SFX_CONFIRM);
+                    open_osk(st, OSK_RA_PASS, VIEW_XMB, "Senha RetroAchievements", st->ra_pending_pass, 1);
+                } else if (s == 2) {
+                    if (!st->ra_pending_user[0] || !st->ra_pending_pass[0]) {
+                        ultraos_audio_play(SFX_BACK);
+                        show_toast(st, "Preencha usuário e senha primeiro", 2.0);
+                    } else if (st->bg_pid > 0) {
+                        show_toast(st, "Aguarde a tarefa atual...", 1.5);
+                    } else {
+                        ultraos_audio_play(SFX_CONFIRM);
+                        show_toast(st, "Conectando no RetroAchievements...", 2.5);
+                        start_bg_task(st, BG_RA_LOGIN, "/usr/bin/ultraos-ra", "login",
+                                      st->ra_pending_user, st->ra_pending_pass);
+                    }
+                } else if (s == 3) {
+                    st->cfg.ra_mode ^= 1;
+                    st->cfg_dirty = 1;
+                    ultraos_audio_play(SFX_CONFIRM);
+                }
             }
         } else if (st->cat == CAT_SISTEMA) {
             int s = st->sel[CAT_SISTEMA];
@@ -3737,13 +4836,17 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 ultraos_audio_play_demo();
                 show_toast(st, "Demo PS5 SFX enviada ao DAC", 2.0);
             } else if (s == 8) {
+                copy_str(st->launch_rom_name, sizeof(st->launch_rom_name), "RetroArch (Manual)");
+                st->launch_rom_path[0] = '\0';
+                st->pending_launch = 2;
+            } else if (s == 9) {
                 ultraos_audio_play(SFX_CONFIRM);
                 st->view = VIEW_DIAG;
-            } else if (s == 9) {
-                *do_sleep = 1;
             } else if (s == 10) {
-                *do_reboot = 1;
+                *do_sleep = 1;
             } else if (s == 11) {
+                *do_reboot = 1;
+            } else if (s == 12) {
                 *do_poweroff = 1;
             }
         }
@@ -3853,17 +4956,20 @@ static void read_last_launch_error(char *out, size_t sz) {
     else if (last_any[0]) copy_str(out, sz, last_any);
 }
 
-static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, size_t *fb_size,
+static int run_game_session(app_t *st, int ra_menu_mode, int *tty_fd, int *fb_fd, uint8_t **fb, size_t *fb_size,
                             struct fb_var_screeninfo *vi, struct fb_fix_screeninfo *fi,
                             int *ev_fds, int *ev_is_joy, int *do_poweroff) {
     const platform_t *p = &g_platforms[st->launch_plat_idx];
-    const char *core_spec = active_core_spec(p);
+    const char *sys_arg = ra_menu_mode ? "retroarch-menu" : p->dir;
+    const char *core_spec = ra_menu_mode ? "" : active_core_spec(p);
 
     /* 1. Overlay visual de carregamento */
     draw_launching_overlay(st, p);
     blit_to_fb(*fb, vi, fi);
 
-    /* 2. SFX de confirmacao curto e gravacao de configuracoes */
+    /* 2. Para qualquer musica em reproducao, toca SFX e salva configuracoes */
+    mp_stop();
+    mp_sync_to_app(st);
     ultraos_audio_play(SFX_CONFIRM);
     usleep(140000);
     if (st->cfg_dirty) save_config(st);
@@ -3893,13 +4999,13 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
     /* 5. Abre teclas fisicas de Power, Volume e joypad (RO) para monitorar durante o jogo */
     int pwr_fd = -1, vol_fd = -1, joy_fd = -1;
     open_game_monitor_fds(&pwr_fd, &vol_fd, &joy_fd);
-    int is_ra_core = (strncmp(core_spec, "standalone:", 11) != 0 &&
-                      strncmp(core_spec, "native:", 7) != 0);
+    int is_ra_core = ra_menu_mode || (strncmp(core_spec, "standalone:", 11) != 0 &&
+                                      strncmp(core_spec, "native:", 7) != 0);
 
     char hc_arg[4];
     char ad_arg[4];
     snprintf(hc_arg, sizeof(hc_arg), "%d", st->cfg.ra_mode ? 1 : 0);
-    snprintf(ad_arg, sizeof(ad_arg), "%d", p->analog_dpad ? 1 : 0);
+    snprintf(ad_arg, sizeof(ad_arg), "%d", ra_menu_mode ? 0 : (p->analog_dpad ? 1 : 0));
 
     pid_t pid = fork();
     int wstatus = 0;
@@ -3919,9 +5025,9 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
         }
         char *const argv[] = {
             (char *)"/usr/bin/ultraos-launch",
-            (char *)p->dir,
+            (char *)sys_arg,
             (char *)core_spec,
-            st->launch_rom_path,
+            ra_menu_mode ? (char *)"" : st->launch_rom_path,
             hc_arg,
             ad_arg,
             NULL
@@ -3933,7 +5039,7 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
         int pwr_down = 0;
         double pwr_t0 = 0.0;
         int l3_held = 0;
-        int shader_on = 0;
+        int shader_on = ra_menu_mode ? 0 : 1;
         double quit_fallback_at = 0.0;
 
         for (;;) {
@@ -4162,7 +5268,10 @@ int main(int argc, char **argv) {
                       strcmp(argv[1], "--test-render-diag") == 0 ||
                       strcmp(argv[1], "--test-render-wifi") == 0 ||
                       strcmp(argv[1], "--test-render-ota") == 0 ||
-                      strcmp(argv[1], "--test-render-osk") == 0)) {
+                      strcmp(argv[1], "--test-render-osk") == 0 ||
+                      strcmp(argv[1], "--test-render-music") == 0 ||
+                      strcmp(argv[1], "--test-render-ra") == 0 ||
+                      strcmp(argv[1], "--test-render-ra-logged") == 0)) {
         st.offline_mock = 1;
         load_config(&st);
         ultraos_audio_init(1);
@@ -4178,7 +5287,37 @@ int main(int argc, char **argv) {
 
         if (strcmp(argv[1], "--test-render-sys") == 0) {
             st.cat = CAT_SISTEMA;
-            st.sel[CAT_SISTEMA] = 0; /* Wi-Fi */
+            st.sel[CAT_SISTEMA] = 8; /* Abrir RetroArch */
+            st.scroll[CAT_SISTEMA] = 3;
+        } else if (strcmp(argv[1], "--test-render-music") == 0) {
+            st.cat = CAT_MUSICA;
+            st.view = VIEW_MUSIC_PLAYER;
+            copy_str(st.music_subpath, sizeof(st.music_subpath), "Synthwave");
+            copy_str(st.mp_folder, sizeof(st.mp_folder), "Synthwave Collective");
+            copy_str(st.mp_title, sizeof(st.mp_title), "Neon Horizon");
+            copy_str(st.mp_codec, sizeof(st.mp_codec), "FLAC");
+            st.mp_rate = 96000;
+            st.mp_bits = 24;
+            st.mp_dur_sec = 298;
+            st.mp_elapsed_sec = 134;
+            st.mp_playing = 1;
+            st.mp_paused = 0;
+            st.mp_track_idx = 1;
+            st.mp_track_count = 12;
+        } else if (strcmp(argv[1], "--test-render-ra") == 0) {
+            st.cat = CAT_CONQUISTAS;
+            st.ra_logged = 0;
+            copy_str(st.ra_pending_user, sizeof(st.ra_pending_user), "banzaibill7");
+            copy_str(st.ra_msg, sizeof(st.ra_msg), "Insira usuário e senha para conectar");
+            st.sel[CAT_CONQUISTAS] = 0;
+        } else if (strcmp(argv[1], "--test-render-ra-logged") == 0) {
+            st.cat = CAT_CONQUISTAS;
+            st.ra_logged = 1;
+            copy_str(st.ra_user, sizeof(st.ra_user), "banzaibill7");
+            copy_str(st.ra_score, sizeof(st.ra_score), "14250");
+            copy_str(st.ra_soft_score, sizeof(st.ra_soft_score), "3840");
+            copy_str(st.ra_msg, sizeof(st.ra_msg), "Perfil sincronizado");
+            st.sel[CAT_CONQUISTAS] = 0;
         } else if (strcmp(argv[1], "--test-render-wifi") == 0) {
             st.cat = CAT_SISTEMA;
             st.view = VIEW_WIFI;
@@ -4385,8 +5524,9 @@ int main(int argc, char **argv) {
         }
 
         if (st.pending_launch) {
+            int launch_kind = st.pending_launch;
             st.pending_launch = 0;
-            int lrc = run_game_session(&st, &tty_fd, &fb_fd, &fb, &fb_size, &vi, &fi,
+            int lrc = run_game_session(&st, launch_kind == 2, &tty_fd, &fb_fd, &fb, &fb_size, &vi, &fi,
                                        ev_fds, ev_is_joy, &do_poweroff);
             if (do_poweroff) break;
             if (lrc < 0) break;
@@ -4409,6 +5549,7 @@ int main(int argc, char **argv) {
             last_tel = cur;
         }
 
+        mp_sync_to_app(&st);
         render_frame(&st, cur - t0, ultraos_audio_get_peak());
         draw_toast_overlay(&st, cur);
         blit_to_fb(fb, &vi, &fi);
@@ -4434,6 +5575,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    mp_stop();
     if (st.cfg_dirty) save_config(&st);
     if (st.bg_pid > 0) {
         int reaped = 0;

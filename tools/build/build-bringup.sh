@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.5 - Empacotador do Modo 1 (100% microSD)
+# UltraOS 0.5 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr
@@ -166,6 +166,10 @@ cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-udhcpc.script" "$ROOTFS_ROOT/usr/b
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-udhcpc.script"
 cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-ota" "$ROOTFS_ROOT/usr/bin/ultraos-ota"
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-ota"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-ra" "$ROOTFS_ROOT/usr/bin/ultraos-ra"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-ra"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-music" "$ROOTFS_ROOT/usr/bin/ultraos-music"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-music"
 
 mksquashfs "$ROOTFS_ROOT" "$SD_P1/ultraos/rootfs.squashfs" \
 	-comp xz -b 131072 -all-root -noappend -no-progress
