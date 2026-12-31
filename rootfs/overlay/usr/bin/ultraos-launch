@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.1 - Launcher de emulacao (Hibrido RO sobre /stock)
+# UltraOS 0.4.2 - Launcher de emulacao (Hibrido RO sobre /stock)
 # Uso: ultraos-launch <sys_id> <core_spec> <rom_path> <ra_hardcore_0_1> <analog_dpad_0_1>
 #
 # Garantia de seguranca: nenhuma escrita no eMMC (/stock e estritamente RO).
@@ -7,338 +7,111 @@
 
 LOG="/data/ultraos-launch.log"
 ACTIVE_SHADER_FILE="/run/ultraos/active-shader.path"
+USER_QUIT_FILE="/run/ultraos/user-quit"
 SEATD_PID=""
 SWAY_PID=""
 WAYLAND_OK=0
 
-cleanup() {
-	if [ -n "$SWAY_PID" ] && kill -0 "$SWAY_PID" 2>/dev/null; then
-		kill -TERM "$SWAY_PID" 2>/dev/null || true
-		i=0
-		while kill -0 "$SWAY_PID" 2>/dev/null && [ "$i" -lt 15 ]; do
-			usleep 100000 2>/dev/null || sleep 1
-			i=$((i + 1))
-		done
-		kill -9 "$SWAY_PID" 2>/dev/null || true
-		wait "$SWAY_PID" 2>/dev/null || true
-	fi
-	if [ -n "$SEATD_PID" ] && kill -0 "$SEATD_PID" 2>/dev/null; then
-		kill -TERM "$SEATD_PID" 2>/dev/null || true
-		i=0
-		while kill -0 "$SEATD_PID" 2>/dev/null && [ "$i" -lt 10 ]; do
-			usleep 100000 2>/dev/null || sleep 1
-			i=$((i + 1))
-		done
-		kill -9 "$SEATD_PID" 2>/dev/null || true
-		wait "$SEATD_PID" 2>/dev/null || true
-	fi
-	rm -f /run/seatd.sock /run/ultraos/wayland-* /run/ultraos/sway-ipc.sock "$ACTIVE_SHADER_FILE" 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
-
-mkdir -p /data /data/home /data/config /data/share /data/retroarch/config \
-	/tmp/cache /tmp/playlists /tmp/overlays /tmp/database /tmp/shaders /tmp/assets /run/ultraos \
-	/mnt/sd/bios /mnt/sd/saves /mnt/sd/states /mnt/sd/screenshots /mnt/sd/cores 2>/dev/null || true
-chmod 0700 /run/ultraos 2>/dev/null || true
-
-SYS_ID="${1:-unknown}"
-CORE_SPEC="${2:-}"
-ROM_PATH="${3:-}"
-RA_HARDCORE="${4:-0}"
-ANALOG_DPAD="${5:-0}"
-
-{
-	echo "=== UltraOS 0.4.1 Launch ==="
-	echo "DATE=$(date 2>/dev/null || echo '?')"
-	echo "SYS_ID=$SYS_ID"
-	echo "CORE_SPEC=$CORE_SPEC"
-	echo "ROM_PATH=$ROM_PATH"
-	echo "RA_HARDCORE=$RA_HARDCORE"
-	echo "ANALOG_DPAD=$ANALOG_DPAD"
-} > "$LOG"
-
-fail() {
-	msg="$1"
-	rc="$2"
-	echo "ERRO: $msg" >> "$LOG"
-	echo "ULTRAOS_EXIT=$rc" >> "$LOG"
-	sync
-	exit "$rc"
-}
-
-[ -n "$CORE_SPEC" ] || fail "Core nao especificado" 10
-[ -f "$ROM_PATH" ] || fail "ROM nao encontrada: $ROM_PATH" 11
-
-# Ambiente totalmente isolado no microSD (zero escritas no eMMC)
-export HOME="/data/home"
-export XDG_CONFIG_HOME="/data/config"
-export XDG_DATA_HOME="/data/share"
-export XDG_CACHE_HOME="/tmp/cache"
-export XDG_RUNTIME_DIR="/run/ultraos"
-export TMPDIR="/tmp"
-export LD_LIBRARY_PATH="/stock/usr/lib/mali:/stock/usr/lib:/stock/usr/lib/pulseaudio"
-export VK_ICD_FILENAMES="/stock/usr/share/vulkan/icd.d/mali.json"
-unset WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE
-
-# Selecao de diretorio BIOS (prioriza /mnt/sd/bios se nao vazio, senao /mnt/sd/roms/bios)
-BIOS_DIR="/mnt/sd/bios"
-if [ -d /mnt/sd/bios ] && [ -n "$(ls -A /mnt/sd/bios 2>/dev/null)" ]; then
-	BIOS_DIR="/mnt/sd/bios"
-elif [ -d /mnt/sd/roms/bios ] && [ -n "$(ls -A /mnt/sd/roms/bios 2>/dev/null)" ]; then
-	BIOS_DIR="/mnt/sd/roms/bios"
-fi
-
-# Rotacao: painel interno DSI-1 (fbcon=rotate:3) usa 1 (90 CCW); HDMI/USB-DP usa 0
-VIDEO_ROT="0"
-if grep -q "fbcon=rotate:3" /proc/cmdline 2>/dev/null; then
-	VIDEO_ROT="1"
-fi
-
-# Sessao Wayland sob demanda (seatd + sway transform 270) para menu/OSD em pe no DSI-1
-RA_CTX_DRIVER="kms"
-RA_VIDEO_ROT="$VIDEO_ROT"
-SDL_VIDEODRIVER="kmsdrm"
-export EGL_PLATFORM="gbm"
-
-if [ "$VIDEO_ROT" = "1" ] && [ -x /stock/usr/bin/seatd ] && [ -x /stock/usr/bin/sway ]; then
-	rm -f /run/seatd.sock /run/ultraos/wayland-* /run/ultraos/sway-ipc.sock 2>/dev/null || true
-	/stock/usr/bin/seatd -u root > /tmp/ultraos-seatd.log 2>&1 &
-	SEATD_PID=$!
-	i=0
-	while [ ! -S /run/seatd.sock ] && [ "$i" -lt 20 ]; do
-		if ! kill -0 "$SEATD_PID" 2>/dev/null; then
-			break
-		fi
-		usleep 100000 2>/dev/null || sleep 1
-		i=$((i + 1))
-	done
-
-	if [ -S /run/seatd.sock ]; then
-		SWAY_CFG="/tmp/ultraos-sway.conf"
-		cat > "$SWAY_CFG" <<'EOF'
-output DSI-1 transform 270
-output * bg #000000 solid_color
-default_border none
-default_floating_border none
-for_window [app_id=".*"] fullscreen enable
-seat * hide_cursor 1
-input * {
-    xkb_layout "us"
-}
-EOF
-		EGL_PLATFORM=gbm \
-		WLR_BACKENDS=drm \
-		WLR_DRM_DEVICES=/dev/dri/card0 \
-		WLR_LIBINPUT_NO_DEVICES=1 \
-		WLR_NO_HARDWARE_CURSORS=1 \
-		WLR_RENDERER=gles2 \
-		LIBSEAT_BACKEND=seatd \
-		SEATD_SOCK=/run/seatd.sock \
-		XDG_VTNR=1 \
-		XDG_RUNTIME_DIR=/run/ultraos \
-		SWAYSOCK=/run/ultraos/sway-ipc.sock \
-		/stock/usr/bin/sway -c "$SWAY_CFG" > /tmp/ultraos-sway.log 2>&1 &
-		SWAY_PID=$!
-
-		WSOCK=""
-		i=0
-		while [ "$i" -lt 35 ]; do
-			if ! kill -0 "$SWAY_PID" 2>/dev/null; then
-				break
-			fi
-			for ws in /run/ultraos/wayland-*; do
-				case "$ws" in
-					*.lock) continue ;;
-				esac
-				if [ -S "$ws" ]; then
-					WSOCK="$ws"
-					break
-				fi
-			done
-			[ -n "$WSOCK" ] && break
-			usleep 100000 2>/dev/null || sleep 1
-			i=$((i + 1))
-		done
-
-		if [ -n "$WSOCK" ]; then
-			WAYLAND_OK=1
-			export WAYLAND_DISPLAY="$(basename "$WSOCK")"
-			export EGL_PLATFORM="wayland"
-			export XDG_SESSION_TYPE="wayland"
-			SDL_VIDEODRIVER="wayland"
-			RA_CTX_DRIVER="wayland"
-			RA_VIDEO_ROT="0"
-			echo "DISPLAY_MODE=wayland (sway transform 270, $WAYLAND_DISPLAY)" >> "$LOG"
-		fi
-	fi
-
-	if [ "$WAYLAND_OK" -eq 0 ]; then
-		{
-			echo "AVISO: Wayland nao iniciou; usando fallback KMS (video_rotation=$VIDEO_ROT)"
-			echo "--- seatd log ---"
-			cat /tmp/ultraos-seatd.log 2>/dev/null || true
-			echo "--- sway log ---"
-			cat /tmp/ultraos-sway.log 2>/dev/null || true
-		} >> "$LOG"
-		if [ -n "$SWAY_PID" ]; then
+stop_wayland() {
+	had_wl=0
+	if [ -n "$SWAY_PID" ]; then
+		had_wl=1
+		if kill -0 "$SWAY_PID" 2>/dev/null; then
 			kill -TERM "$SWAY_PID" 2>/dev/null || true
-			kill -9 "$SWAY_PID" 2>/dev/null || true
-			wait "$SWAY_PID" 2>/dev/null || true
-			SWAY_PID=""
+			i=0
+			while kill -0 "$SWAY_PID" 2>/dev/null && [ "$i" -lt 20 ]; do
+				usleep 100000 2>/dev/null || sleep 1
+				i=$((i + 1))
+			done
+			if kill -0 "$SWAY_PID" 2>/dev/null; then
+				kill -9 "$SWAY_PID" 2>/dev/null || true
+			fi
 		fi
-		if [ -n "$SEATD_PID" ]; then
-			kill -TERM "$SEATD_PID" 2>/dev/null || true
-			kill -9 "$SEATD_PID" 2>/dev/null || true
-			wait "$SEATD_PID" 2>/dev/null || true
-			SEATD_PID=""
-		fi
-		rm -f /run/seatd.sock /run/ultraos/wayland-* /run/ultraos/sway-ipc.sock 2>/dev/null || true
-		unset WAYLAND_DISPLAY XDG_SESSION_TYPE
-		export EGL_PLATFORM="gbm"
-		SDL_VIDEODRIVER="kmsdrm"
-		RA_CTX_DRIVER="kms"
-		RA_VIDEO_ROT="$VIDEO_ROT"
-		echo "DISPLAY_MODE=kms-fallback (video_rotation=$RA_VIDEO_ROT)" >> "$LOG"
+		wait "$SWAY_PID" 2>/dev/null || true
+		SWAY_PID=""
 	fi
-else
+	if [ -n "$SEATD_PID" ]; then
+		had_wl=1
+		if kill -0 "$SEATD_PID" 2>/dev/null; then
+			kill -TERM "$SEATD_PID" 2>/dev/null || true
+			i=0
+			while kill -0 "$SEATD_PID" 2>/dev/null && [ "$i" -lt 10 ]; do
+				usleep 100000 2>/dev/null || sleep 1
+				i=$((i + 1))
+			done
+			if kill -0 "$SEATD_PID" 2>/dev/null; then
+				kill -9 "$SEATD_PID" 2>/dev/null || true
+			fi
+		fi
+		wait "$SEATD_PID" 2>/dev/null || true
+		SEATD_PID=""
+	fi
+	rm -f /run/seatd.sock /run/ultraos/wayland-* /run/ultraos/sway-ipc* 2>/dev/null || true
+	if [ "$had_wl" -eq 1 ]; then
+		usleep 150000 2>/dev/null || sleep 1
+	fi
+}
+
+dump_wayland_logs() {
+	{
+		echo "--- seatd log ---"
+		cat /tmp/ultraos-seatd.log 2>/dev/null || true
+		echo "--- sway log ---"
+		cat /tmp/ultraos-sway.log 2>/dev/null || true
+	} >> "$LOG"
+}
+
+switch_to_kms_fallback() {
+	dump_wayland_logs
+	stop_wayland
+	WAYLAND_OK=0
+	unset WAYLAND_DISPLAY XDG_SESSION_TYPE MALI_DEFAULT_DISPLAY
 	export EGL_PLATFORM="gbm"
 	SDL_VIDEODRIVER="kmsdrm"
+	export SDL_VIDEODRIVER
 	RA_CTX_DRIVER="kms"
-	RA_VIDEO_ROT="0"
-	echo "DISPLAY_MODE=kms (video_rotation=0)" >> "$LOG"
-fi
-export SDL_VIDEODRIVER
+	RA_VIDEO_ROT="$VIDEO_ROT"
+	echo "DISPLAY_MODE=kms-fallback (video_rotation=$RA_VIDEO_ROT)" >> "$LOG"
+}
 
-# Selecao de shader padrao por plataforma (toggle rapido em L3 + B)
-ACTIVE_SHADER=""
-case "$SYS_ID" in
-	gb|gbc|gba|gamegear|nds)
-		if [ -f /stock/usr/share/glsl-shaders/handheld/lcd3x.glslp ]; then
-			ACTIVE_SHADER="/stock/usr/share/glsl-shaders/handheld/lcd3x.glslp"
-		else
-			ACTIVE_SHADER="$(find /stock/usr/share/glsl-shaders -name 'lcd3x.glslp' 2>/dev/null | head -n 1)"
-		fi
-		;;
-	*)
-		for cand in \
-			/stock/usr/share/glsl-shaders/crt/zfast-crt.glslp \
-			/stock/usr/share/glsl-shaders/crt/zfast_crt_nogeo.glslp \
-			/stock/usr/share/glsl-shaders/crt/crt-pi.glslp \
-			/stock/usr/share/glsl-shaders/crt/crt-easymode.glslp \
-			/stock/usr/share/glsl-shaders/crt/fakelottes.glslp; do
-			if [ -f "$cand" ]; then
-				ACTIVE_SHADER="$cand"
-				break
-			fi
-		done
-		;;
-esac
-
-if [ -n "$ACTIVE_SHADER" ]; then
-	printf '%s\n' "$ACTIVE_SHADER" > "$ACTIVE_SHADER_FILE"
-else
-	rm -f "$ACTIVE_SHADER_FILE"
-fi
-
-{
-	echo "BIOS_DIR=$BIOS_DIR"
-	echo "VIDEO_ROT=$VIDEO_ROT"
-	echo "ACTIVE_SHADER=${ACTIVE_SHADER:-NONE}"
-} >> "$LOG"
-
-# Modo 1: PICO-8 nativo (cai automaticamente para fake08_libretro.so se ausente)
-if [ "$CORE_SPEC" = "native:pico8" ]; then
-	PICO8_BIN=""
-	if [ -x /mnt/sd/bios/pico8/pico8_64 ]; then
-		PICO8_BIN="/mnt/sd/bios/pico8/pico8_64"
-	elif [ -x /mnt/sd/roms/pico8/pico8_64 ]; then
-		PICO8_BIN="/mnt/sd/roms/pico8/pico8_64"
-	fi
-	if [ -n "$PICO8_BIN" ]; then
-		echo "EXEC=native:pico8 ($PICO8_BIN)" >> "$LOG"
-		SDL_VIDEODRIVER="$SDL_VIDEODRIVER" SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
-			"$PICO8_BIN" -run "$ROM_PATH" >> "$LOG" 2>&1
-		rc=$?
-		sync
-		echo "ULTRAOS_EXIT=$rc" >> "$LOG"
-		exit "$rc"
-	fi
-	echo "AVISO: pico8_64 ausente; usando fallback fake08_libretro.so" >> "$LOG"
-	CORE_SPEC="fake08_libretro.so"
-fi
-
-# Modo 2: PPSSPP standalone (prioriza override libretro em /mnt/sd/cores se existir)
-if [ "$CORE_SPEC" = "standalone:ppsspp" ]; then
-	if [ -f /mnt/sd/cores/ppsspp_libretro.so ]; then
-		echo "AVISO: usando override /mnt/sd/cores/ppsspp_libretro.so" >> "$LOG"
-		CORE_SPEC="ppsspp_libretro.so"
-	elif [ -x /stock/usr/bin/ppsspp ]; then
-		PSP_DIR="/data/config/ppsspp/PSP/SYSTEM"
-		PSP_INI="$PSP_DIR/ppsspp.ini"
-		mkdir -p "$PSP_DIR" 2>/dev/null || true
-		if [ ! -f "$PSP_INI" ]; then
-			PSP_ROT="1"
-			if [ "$WAYLAND_OK" -eq 0 ] && [ "$VIDEO_ROT" = "1" ]; then
-				PSP_ROT="2"
-			fi
-			cat > "$PSP_INI" <<EOF
-[Graphics]
-DisplayRotation = $PSP_ROT
-FullScreen = True
-VSyncInterval = True
-FrameSkip = 0
-InternalResolution = 2
-
-[Sound]
-Enable = True
-
-[Control]
-IgnoreWindowsKey = True
-EOF
-		fi
-		echo "EXEC=standalone:ppsspp (/stock/usr/bin/ppsspp)" >> "$LOG"
-		SDL_VIDEODRIVER="$SDL_VIDEODRIVER" SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
-			/stock/usr/bin/ppsspp --fullscreen "$ROM_PATH" >> "$LOG" 2>&1
-		rc=$?
-		sync
-		echo "ULTRAOS_EXIT=$rc" >> "$LOG"
-		exit "$rc"
+calc_elapsed() {
+	t0="${1:-0}"
+	t1="${2:-0}"
+	case "$t0" in ''|*[!0-9]*) t0=0 ;; esac
+	case "$t1" in ''|*[!0-9]*) t1=0 ;; esac
+	if [ "$t0" -gt 0 ] && [ "$t1" -ge "$t0" ]; then
+		printf '%d' "$((t1 - t0))"
 	else
-		fail "PPSSPP ausente em /stock" 14
+		printf '0'
 	fi
-fi
+}
 
-# Modo 3: RetroArch + core libretro
-RA_BIN="/stock/usr/bin/retroarch"
-[ -x "$RA_BIN" ] || fail "RetroArch ausente em /stock/usr/bin/retroarch" 12
+should_fallback_kms() {
+	chk_rc="${1:-0}"
+	chk_elapsed="${2:-0}"
+	[ "$WAYLAND_OK" -eq 1 ] || return 1
 
-CORE_PATH=""
-if [ -f "/mnt/sd/cores/$CORE_SPEC" ]; then
-	CORE_PATH="/mnt/sd/cores/$CORE_SPEC"
-elif [ -f "/stock/usr/lib/libretro/$CORE_SPEC" ]; then
-	CORE_PATH="/stock/usr/lib/libretro/$CORE_SPEC"
-else
-	fail "Core ausente: $CORE_SPEC" 13
-fi
+	sway_alive=0
+	if [ -n "$SWAY_PID" ] && kill -0 "$SWAY_PID" 2>/dev/null; then
+		sway_alive=1
+	fi
+	echo "WAYLAND_RESULT rc=$chk_rc sway_alive=$sway_alive elapsed=${chk_elapsed}s" >> "$LOG"
 
-RA_CFG="/data/retroarch/retroarch.cfg"
-if [ ! -f "$RA_CFG" ]; then
-	cat > "$RA_CFG" <<'EOF'
-# UltraOS 0.4.1 - Configuracao base do RetroArch (editavel pelo usuario)
-config_save_on_exit = "true"
-menu_driver = "ozone"
-ozone_menu_color_theme = "1"
-EOF
-fi
+	if [ "$sway_alive" -eq 0 ] || [ "$chk_rc" -ne 0 ]; then
+		return 0
+	fi
+	if [ "$chk_elapsed" -le 4 ] && [ ! -f "$USER_QUIT_FILE" ]; then
+		return 0
+	fi
+	if [ "$chk_elapsed" -lt 6 ]; then
+		dump_wayland_logs
+	fi
+	return 1
+}
 
-RA_HC="false"
-if [ "$RA_HARDCORE" = "1" ]; then
-	RA_HC="true"
-fi
-
-RA_OVR="/tmp/ultraos-ra-override.cfg"
-cat > "$RA_OVR" <<EOF
-# UltraOS 0.4.1 - Override de sessao (gerado automaticamente)
+write_ra_override() {
+	cat > "$RA_OVR" <<EOF
+# UltraOS 0.4.2 - Override de sessao (gerado automaticamente)
 video_driver = "gl"
 video_context_driver = "$RA_CTX_DRIVER"
 video_fullscreen = "true"
@@ -421,10 +194,345 @@ sort_savefiles_enable = "true"
 sort_savestates_enable = "true"
 cheevos_hardcore_mode_enable = "$RA_HC"
 EOF
+}
+
+cleanup() {
+	stop_wayland
+	rm -f "$ACTIVE_SHADER_FILE" "$USER_QUIT_FILE" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p /data /data/home /data/config /data/share /data/retroarch/config \
+	/tmp/cache /tmp/playlists /tmp/overlays /tmp/database /tmp/shaders /tmp/assets /tmp/ultraos-cwd /run/ultraos \
+	/mnt/sd/bios /mnt/sd/saves /mnt/sd/states /mnt/sd/screenshots /mnt/sd/cores 2>/dev/null || true
+chmod 0700 /run/ultraos 2>/dev/null || true
+rm -f "$USER_QUIT_FILE" 2>/dev/null || true
+
+SYS_ID="${1:-unknown}"
+CORE_SPEC="${2:-}"
+ROM_PATH="${3:-}"
+RA_HARDCORE="${4:-0}"
+ANALOG_DPAD="${5:-0}"
+
+{
+	echo "=== UltraOS 0.4.2 Launch ==="
+	echo "DATE=$(date 2>/dev/null || echo '?')"
+	echo "SYS_ID=$SYS_ID"
+	echo "CORE_SPEC=$CORE_SPEC"
+	echo "ROM_PATH=$ROM_PATH"
+	echo "RA_HARDCORE=$RA_HARDCORE"
+	echo "ANALOG_DPAD=$ANALOG_DPAD"
+} > "$LOG"
+
+fail() {
+	msg="$1"
+	rc="$2"
+	echo "ERRO: $msg" >> "$LOG"
+	echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+	sync
+	exit "$rc"
+}
+
+[ -n "$CORE_SPEC" ] || fail "Core nao especificado" 10
+[ -f "$ROM_PATH" ] || fail "ROM nao encontrada: $ROM_PATH" 11
+
+# Ambiente totalmente isolado no microSD (zero escritas no eMMC)
+export HOME="/data/home"
+export XDG_CONFIG_HOME="/data/config"
+export XDG_DATA_HOME="/data/share"
+export XDG_CACHE_HOME="/tmp/cache"
+export XDG_RUNTIME_DIR="/run/ultraos"
+export TMPDIR="/tmp"
+export LD_LIBRARY_PATH="/stock/usr/lib/mali:/stock/usr/lib:/stock/usr/lib/pulseaudio"
+export VK_ICD_FILENAMES="/stock/usr/share/vulkan/icd.d/mali.json"
+unset WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE MALI_DEFAULT_DISPLAY
+
+# libmali-g24p0 sob sway exige MALI_WAYLAND_AFBC=0 (env + ./mali_debug.config no CWD)
+printf 'MALI_WAYLAND_AFBC=0\n' > /tmp/ultraos-cwd/mali_debug.config 2>/dev/null || true
+cd /tmp/ultraos-cwd 2>/dev/null || true
+export MALI_WAYLAND_AFBC="0"
+
+# Selecao de diretorio BIOS (prioriza /mnt/sd/bios se nao vazio, senao /mnt/sd/roms/bios)
+BIOS_DIR="/mnt/sd/bios"
+if [ -d /mnt/sd/bios ] && [ -n "$(ls -A /mnt/sd/bios 2>/dev/null)" ]; then
+	BIOS_DIR="/mnt/sd/bios"
+elif [ -d /mnt/sd/roms/bios ] && [ -n "$(ls -A /mnt/sd/roms/bios 2>/dev/null)" ]; then
+	BIOS_DIR="/mnt/sd/roms/bios"
+fi
+
+# Rotacao: painel interno DSI-1 (fbcon=rotate:3) usa 1 (90 CCW); HDMI/USB-DP usa 0
+VIDEO_ROT="0"
+if grep -q "fbcon=rotate:3" /proc/cmdline 2>/dev/null; then
+	VIDEO_ROT="1"
+fi
+
+# Sessao Wayland sob demanda (seatd + sway transform 270) para menu/OSD em pe no DSI-1
+RA_CTX_DRIVER="kms"
+RA_VIDEO_ROT="$VIDEO_ROT"
+SDL_VIDEODRIVER="kmsdrm"
+export EGL_PLATFORM="gbm"
+
+if [ "$VIDEO_ROT" = "1" ] && [ -x /stock/usr/bin/seatd ] && [ -x /stock/usr/bin/sway ]; then
+	rm -f /run/seatd.sock /run/ultraos/wayland-* /run/ultraos/sway-ipc* /tmp/ultraos-seatd.log /tmp/ultraos-sway.log 2>/dev/null || true
+	/stock/usr/bin/seatd -u root > /tmp/ultraos-seatd.log 2>&1 &
+	SEATD_PID=$!
+	i=0
+	while [ ! -S /run/seatd.sock ] && [ "$i" -lt 20 ]; do
+		if ! kill -0 "$SEATD_PID" 2>/dev/null; then
+			break
+		fi
+		usleep 100000 2>/dev/null || sleep 1
+		i=$((i + 1))
+	done
+
+	if [ -S /run/seatd.sock ]; then
+		SWAY_CFG="/tmp/ultraos-sway.conf"
+		cat > "$SWAY_CFG" <<'EOF'
+xwayland disable
+seat * hide_cursor 1000
+default_border none
+default_floating_border none
+output DSI-1 transform 270
+output DSI-1 bg #000000 solid_color
+output DSI-1 max_render_time off
+EOF
+		EGL_PLATFORM=gbm \
+		MALI_WAYLAND_AFBC=0 \
+		WLR_BACKENDS=drm \
+		WLR_DRM_DEVICES=/dev/dri/card0 \
+		WLR_LIBINPUT_NO_DEVICES=1 \
+		WLR_NO_HARDWARE_CURSORS=1 \
+		WLR_RENDERER=gles2 \
+		LIBSEAT_BACKEND=seatd \
+		SEATD_SOCK=/run/seatd.sock \
+		XDG_VTNR=1 \
+		XDG_RUNTIME_DIR=/run/ultraos \
+		/stock/usr/bin/sway -V -c "$SWAY_CFG" > /tmp/ultraos-sway.log 2>&1 &
+		SWAY_PID=$!
+
+		WSOCK=""
+		i=0
+		while [ "$i" -lt 35 ]; do
+			if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+				break
+			fi
+			for ws in /run/ultraos/wayland-*; do
+				case "$ws" in
+					*.lock) continue ;;
+				esac
+				if [ -S "$ws" ]; then
+					WSOCK="$ws"
+					break
+				fi
+			done
+			[ -n "$WSOCK" ] && break
+			usleep 100000 2>/dev/null || sleep 1
+			i=$((i + 1))
+		done
+
+		if [ -n "$WSOCK" ]; then
+			usleep 200000 2>/dev/null || sleep 1
+			if kill -0 "$SWAY_PID" 2>/dev/null && [ -S "$WSOCK" ]; then
+				WAYLAND_OK=1
+				export WAYLAND_DISPLAY="$(basename "$WSOCK")"
+				export EGL_PLATFORM="wayland"
+				export MALI_DEFAULT_DISPLAY="wayland"
+				export MALI_WAYLAND_AFBC="0"
+				export XDG_SESSION_TYPE="wayland"
+				SDL_VIDEODRIVER="wayland"
+				RA_CTX_DRIVER="wayland"
+				RA_VIDEO_ROT="0"
+				echo "DISPLAY_MODE=wayland (sway transform 270, $WAYLAND_DISPLAY)" >> "$LOG"
+			fi
+		fi
+	fi
+
+	if [ "$WAYLAND_OK" -eq 0 ]; then
+		echo "AVISO: Wayland nao iniciou; usando fallback KMS (video_rotation=$VIDEO_ROT)" >> "$LOG"
+		switch_to_kms_fallback
+	fi
+else
+	export EGL_PLATFORM="gbm"
+	SDL_VIDEODRIVER="kmsdrm"
+	RA_CTX_DRIVER="kms"
+	RA_VIDEO_ROT="0"
+	echo "DISPLAY_MODE=kms (video_rotation=0)" >> "$LOG"
+fi
+export SDL_VIDEODRIVER
+
+# Selecao de shader padrao por plataforma (toggle rapido em L3 + B)
+ACTIVE_SHADER=""
+case "$SYS_ID" in
+	gb|gbc|gba|gamegear|nds)
+		if [ -f /stock/usr/share/glsl-shaders/handheld/lcd3x.glslp ]; then
+			ACTIVE_SHADER="/stock/usr/share/glsl-shaders/handheld/lcd3x.glslp"
+		else
+			ACTIVE_SHADER="$(find /stock/usr/share/glsl-shaders -name 'lcd3x.glslp' 2>/dev/null | head -n 1)"
+		fi
+		;;
+	*)
+		for cand in \
+			/stock/usr/share/glsl-shaders/crt/zfast-crt.glslp \
+			/stock/usr/share/glsl-shaders/crt/zfast_crt_nogeo.glslp \
+			/stock/usr/share/glsl-shaders/crt/crt-pi.glslp \
+			/stock/usr/share/glsl-shaders/crt/crt-easymode.glslp \
+			/stock/usr/share/glsl-shaders/crt/fakelottes.glslp; do
+			if [ -f "$cand" ]; then
+				ACTIVE_SHADER="$cand"
+				break
+			fi
+		done
+		;;
+esac
+
+if [ -n "$ACTIVE_SHADER" ]; then
+	printf '%s\n' "$ACTIVE_SHADER" > "$ACTIVE_SHADER_FILE"
+else
+	rm -f "$ACTIVE_SHADER_FILE"
+fi
+
+{
+	echo "BIOS_DIR=$BIOS_DIR"
+	echo "VIDEO_ROT=$VIDEO_ROT"
+	echo "ACTIVE_SHADER=${ACTIVE_SHADER:-NONE}"
+} >> "$LOG"
+
+# Modo 1: PICO-8 nativo (cai automaticamente para fake08_libretro.so se ausente)
+if [ "$CORE_SPEC" = "native:pico8" ]; then
+	PICO8_BIN=""
+	if [ -x /mnt/sd/bios/pico8/pico8_64 ]; then
+		PICO8_BIN="/mnt/sd/bios/pico8/pico8_64"
+	elif [ -x /mnt/sd/roms/pico8/pico8_64 ]; then
+		PICO8_BIN="/mnt/sd/roms/pico8/pico8_64"
+	fi
+	if [ -n "$PICO8_BIN" ]; then
+		echo "EXEC=native:pico8 ($PICO8_BIN)" >> "$LOG"
+		t0="$(date +%s 2>/dev/null || echo 0)"
+		SDL_VIDEODRIVER="$SDL_VIDEODRIVER" SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
+			"$PICO8_BIN" -run "$ROM_PATH" >> "$LOG" 2>&1
+		rc=$?
+		t1="$(date +%s 2>/dev/null || echo 0)"
+		elapsed="$(calc_elapsed "$t0" "$t1")"
+		if should_fallback_kms "$rc" "$elapsed"; then
+			echo "AVISO: sessao Wayland encerrou prematuramente; relancando PICO-8 em KMS" >> "$LOG"
+			switch_to_kms_fallback
+			echo "EXEC_FALLBACK=native:pico8 ($PICO8_BIN)" >> "$LOG"
+			SDL_VIDEODRIVER="$SDL_VIDEODRIVER" SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
+				"$PICO8_BIN" -run "$ROM_PATH" >> "$LOG" 2>&1
+			rc=$?
+		fi
+		sync
+		echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+		exit "$rc"
+	fi
+	echo "AVISO: pico8_64 ausente; usando fallback fake08_libretro.so" >> "$LOG"
+	CORE_SPEC="fake08_libretro.so"
+fi
+
+# Modo 2: PPSSPP standalone (prioriza override libretro em /mnt/sd/cores se existir)
+if [ "$CORE_SPEC" = "standalone:ppsspp" ]; then
+	if [ -f /mnt/sd/cores/ppsspp_libretro.so ]; then
+		echo "AVISO: usando override /mnt/sd/cores/ppsspp_libretro.so" >> "$LOG"
+		CORE_SPEC="ppsspp_libretro.so"
+	elif [ -x /stock/usr/bin/ppsspp ]; then
+		PSP_DIR="/data/config/ppsspp/PSP/SYSTEM"
+		PSP_INI="$PSP_DIR/ppsspp.ini"
+		PSP_INI_CREATED=0
+		mkdir -p "$PSP_DIR" 2>/dev/null || true
+		if [ ! -f "$PSP_INI" ]; then
+			PSP_INI_CREATED=1
+			PSP_ROT="1"
+			if [ "$WAYLAND_OK" -eq 0 ] && [ "$VIDEO_ROT" = "1" ]; then
+				PSP_ROT="2"
+			fi
+			cat > "$PSP_INI" <<EOF
+[Graphics]
+DisplayRotation = $PSP_ROT
+FullScreen = True
+VSyncInterval = True
+FrameSkip = 0
+InternalResolution = 2
+
+[Sound]
+Enable = True
+
+[Control]
+IgnoreWindowsKey = True
+EOF
+		fi
+		echo "EXEC=standalone:ppsspp (/stock/usr/bin/ppsspp)" >> "$LOG"
+		t0="$(date +%s 2>/dev/null || echo 0)"
+		SDL_VIDEODRIVER="$SDL_VIDEODRIVER" SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
+			/stock/usr/bin/ppsspp --fullscreen "$ROM_PATH" >> "$LOG" 2>&1
+		rc=$?
+		t1="$(date +%s 2>/dev/null || echo 0)"
+		elapsed="$(calc_elapsed "$t0" "$t1")"
+		if should_fallback_kms "$rc" "$elapsed"; then
+			echo "AVISO: sessao Wayland encerrou prematuramente; relancando PPSSPP em KMS" >> "$LOG"
+			switch_to_kms_fallback
+			if [ "$PSP_INI_CREATED" -eq 1 ] && [ "$VIDEO_ROT" = "1" ] && [ -f "$PSP_INI" ]; then
+				sed -i 's/^DisplayRotation = .*/DisplayRotation = 2/' "$PSP_INI" 2>/dev/null || true
+			fi
+			echo "EXEC_FALLBACK=standalone:ppsspp (/stock/usr/bin/ppsspp)" >> "$LOG"
+			SDL_VIDEODRIVER="$SDL_VIDEODRIVER" SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
+				/stock/usr/bin/ppsspp --fullscreen "$ROM_PATH" >> "$LOG" 2>&1
+			rc=$?
+		fi
+		sync
+		echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+		exit "$rc"
+	else
+		fail "PPSSPP ausente em /stock" 14
+	fi
+fi
+
+# Modo 3: RetroArch + core libretro
+RA_BIN="/stock/usr/bin/retroarch"
+[ -x "$RA_BIN" ] || fail "RetroArch ausente em /stock/usr/bin/retroarch" 12
+
+CORE_PATH=""
+if [ -f "/mnt/sd/cores/$CORE_SPEC" ]; then
+	CORE_PATH="/mnt/sd/cores/$CORE_SPEC"
+elif [ -f "/stock/usr/lib/libretro/$CORE_SPEC" ]; then
+	CORE_PATH="/stock/usr/lib/libretro/$CORE_SPEC"
+else
+	fail "Core ausente: $CORE_SPEC" 13
+fi
+
+RA_CFG="/data/retroarch/retroarch.cfg"
+if [ ! -f "$RA_CFG" ]; then
+	cat > "$RA_CFG" <<'EOF'
+# UltraOS 0.4.2 - Configuracao base do RetroArch (editavel pelo usuario)
+config_save_on_exit = "true"
+menu_driver = "ozone"
+ozone_menu_color_theme = "1"
+EOF
+fi
+
+RA_HC="false"
+if [ "$RA_HARDCORE" = "1" ]; then
+	RA_HC="true"
+fi
+
+RA_OVR="/tmp/ultraos-ra-override.cfg"
+write_ra_override
 
 echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
+t0="$(date +%s 2>/dev/null || echo 0)"
 "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
 rc=$?
+t1="$(date +%s 2>/dev/null || echo 0)"
+elapsed="$(calc_elapsed "$t0" "$t1")"
+
+if should_fallback_kms "$rc" "$elapsed"; then
+	echo "AVISO: sessao Wayland encerrou prematuramente; relancando RetroArch em KMS" >> "$LOG"
+	switch_to_kms_fallback
+	write_ra_override
+	echo "EXEC_FALLBACK=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
+	"$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
+	rc=$?
+fi
+
 sync
 echo "ULTRAOS_EXIT=$rc" >> "$LOG"
 exit "$rc"

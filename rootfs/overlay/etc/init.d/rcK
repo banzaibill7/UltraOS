@@ -1,10 +1,56 @@
 #!/bin/sh
-# UltraOS 0.4 - Encerramento limpo (BusyBox rcK)
+# UltraOS 0.4.2 - Encerramento limpo (BusyBox rcK)
 
-killall wpa_supplicant udhcpc 2>/dev/null || true
+PROCS="wpa_supplicant udhcpc ultraos-wifi ultraos-ota sway seatd retroarch"
+
+# 1. Encerramento gracioso de rede, OTA e sessao grafica
+for p in $PROCS; do
+	killall -TERM "$p" 2>/dev/null || true
+done
+
+i=0
+while [ "$i" -lt 15 ]; do
+	alive=0
+	for p in $PROCS; do
+		if pidof "$p" >/dev/null 2>&1; then
+			alive=1
+			break
+		fi
+	done
+	[ "$alive" -eq 0 ] && break
+	usleep 100000 2>/dev/null || sleep 1
+	i=$((i + 1))
+done
+
+for p in $PROCS; do
+	if pidof "$p" >/dev/null 2>&1; then
+		killall -9 "$p" 2>/dev/null || true
+	fi
+done
+
+# 2. Derruba interfaces wireless antes de descarregar o modulo SDIO
+for iface in wlan0 p2p0; do
+	ifconfig "$iface" down 2>/dev/null || true
+done
+usleep 200000 2>/dev/null || sleep 1
+
+# 3. Descarrega bcmdhd para evitar hang/panic no reboot do RK3576S
+if grep -q '^bcmdhd ' /proc/modules 2>/dev/null; then
+	rmmod bcmdhd 2>/dev/null || true
+	usleep 300000 2>/dev/null || sleep 1
+fi
+
+# 4. Soft-block via rfkill
+for rf in /sys/class/rfkill/rfkill*/soft; do
+	if [ -w "$rf" ]; then
+		echo 1 > "$rf" 2>/dev/null || true
+	fi
+done
+
+# 5. Sincroniza e desmonta microSD com seguranca
 sync
-umount /mnt/sd 2>/dev/null || true
-umount /data 2>/dev/null || true
+umount /mnt/sd 2>/dev/null || umount -l /mnt/sd 2>/dev/null || true
+umount /data 2>/dev/null || umount -l /data 2>/dev/null || true
 mount -o remount,ro /boot 2>/dev/null || true
 swapoff /dev/zram0 2>/dev/null || true
 sync

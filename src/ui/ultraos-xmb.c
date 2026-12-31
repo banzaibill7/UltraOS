@@ -1,10 +1,10 @@
 /*
- * UltraOS 0.4.1 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.4.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
  *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores selecionaveis)
- *   - Wayland sob demanda (seatd + sway transform 270) p/ menu/OSD do RetroArch + atalhos UDP + shaders LCD3x/CRT
+ *   - Wayland sob demanda (seatd + sway transform 270 + MALI_WAYLAND_AFBC=0) com fallback KMS + atalhos UDP + shaders LCD3x/CRT
  *   - Wi-Fi nativo (bcmdhd RO + wpa_supplicant + iw + udhcpc), Teclado Virtual (OSK) e OTA atomico
  *   - Fontes anti-aliased PT-BR geradas por tools/build/gen-font-header.py
  *   - 2 ondas assincronas estilo PSP (#4adede + #ff9f43->#9b6bff) em loop row-major otimizado
@@ -15,7 +15,7 @@
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.4.1"
+#define ULTRAOS_VER "0.4.2"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
@@ -1469,6 +1469,7 @@ static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, c
     }
     pid_t pid = fork();
     if (pid == 0) {
+        setpgid(0, 0);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, 0);
@@ -1490,6 +1491,7 @@ static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, c
         show_toast(st, "Falha ao iniciar tarefa em background", 2.0);
         return -1;
     }
+    setpgid(pid, pid);
     st->bg_pid = pid;
     st->bg_kind = kind;
     return 0;
@@ -3751,6 +3753,12 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
                             }
                         }
                     } else if (ev.code == BTN_START && ev.value == 1 && l3_held) {
+                        int uqfd = open("/run/ultraos/user-quit", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                        if (uqfd >= 0) {
+                            ssize_t wr = write(uqfd, "1\n", 2);
+                            (void)wr;
+                            close(uqfd);
+                        }
                         if (!is_ra_core) {
                             kill(-pid, SIGTERM);
                         } else {
@@ -4180,22 +4188,50 @@ int main(int argc, char **argv) {
     }
 
     if (st.cfg_dirty) save_config(&st);
+    if (st.bg_pid > 0) {
+        int reaped = 0;
+        kill(-st.bg_pid, SIGTERM);
+        for (int k = 0; k < 10; k++) {
+            pid_t w = waitpid(st.bg_pid, NULL, WNOHANG);
+            if (w == st.bg_pid || w < 0) {
+                reaped = 1;
+                break;
+            }
+            usleep(50000);
+        }
+        if (!reaped) {
+            kill(-st.bg_pid, SIGKILL);
+            waitpid(st.bg_pid, NULL, 0);
+        }
+        st.bg_pid = 0;
+        st.bg_kind = BG_NONE;
+    }
     close_input_devices(ev_fds);
-    if (fb && fb != MAP_FAILED) munmap(fb, fb_size);
+    if (fb && fb != MAP_FAILED) {
+        if (do_reboot || do_poweroff) {
+            memset(fb, 0, fb_size);
+        }
+        munmap(fb, fb_size);
+    }
     if (fb_fd >= 0) close(fb_fd);
     if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
     ultraos_audio_shutdown();
 
-    if (do_reboot) {
+    if (do_reboot || do_poweroff) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
         sync();
+        if (getppid() == 1) {
+            const char *cmd = do_reboot
+                ? "/bin/reboot >/dev/null 2>&1"
+                : "/bin/poweroff >/dev/null 2>&1";
+            if (system(cmd) == 0) {
+                sleep(8);
+            }
+        }
         if (system("/etc/init.d/rcK >/dev/null 2>&1") != 0) {}
         sync();
-        reboot(LINUX_REBOOT_CMD_RESTART);
-    } else if (do_poweroff) {
-        sync();
-        if (system("/etc/init.d/rcK >/dev/null 2>&1") != 0) {}
-        sync();
-        reboot(LINUX_REBOOT_CMD_POWER_OFF);
+        reboot(do_reboot ? LINUX_REBOOT_CMD_RESTART : LINUX_REBOOT_CMD_POWER_OFF);
     }
     return 0;
 }
