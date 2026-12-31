@@ -1,4 +1,4 @@
 ::sysinit:/etc/init.d/rcS
-::respawn:/usr/bin/ultraos-bringup
+::respawn:/usr/bin/ultraos-xmb
 ::shutdown:/etc/init.d/rcK
 ttyFIQ0::respawn:-/bin/sh

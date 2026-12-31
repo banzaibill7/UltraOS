@@ -1,4 +1,4 @@
-# UltraOS a0.1 — Container reprodutivel de build (Fase 2 / 3A)
+# UltraOS a0.2 — Container reprodutivel de build (Fase 2 / 3A / XMB)
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -13,6 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dosfstools \
     mtools \
     python3 \
+    python3-pil \
+    fonts-dejavu-core \
     zstd \
     device-tree-compiler \
     git \

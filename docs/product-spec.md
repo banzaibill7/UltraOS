@@ -1,6 +1,6 @@
 # Especificação de Produto — UltraOS v1.0
 
-**Versão atual:** `a0.1` *(escopo alvo: v1.0)*
+**Versão atual:** `a0.2` *(escopo alvo: v1.0)*
 
 Documento oficial com as definições de escopo, experiência do usuário (UI/UX), identidade visual e design sonoro da primeira versão do **UltraOS**, focado exclusivamente no **Game Kiddy GKD 350H Ultra (Rockchip RK3576S)**.
 
@@ -21,13 +21,13 @@ O **UltraOS** nasce para preencher uma lacuna no **GKD 350H Ultra**: oferecer um
 
 ## 2. Matriz de Funcionalidades (v1.0)
 
-### 2.1 Emulação (até Saturn, Dreamcast e N64)
+### 2.1 Emulação e Plataformas (até Saturn, Dreamcast e N64)
 
 | Geração / Categoria | Sistemas incluídos na v1.0 |
 |---|---|
 | **Portáteis clássicos** | Game Boy (`GB`), Game Boy Color (`GBC`), Game Boy Advance (`GBA`), Nintendo DS (`NDS`), PSP |
 | **Consoles 8/16-bit** | NES, SNES, Master System, Mega Drive, Sega CD, 32X, Game Gear, PC Engine |
-| **Arcade** | Neo Geo, Arcade (`FBNeo`) |
+| **Arcade & Fantasia** | Neo Geo, Arcade (`FBNeo`), **PICO-8** (integrado em `Jogos` para manter o menu horizontal mais limpo) |
 | **32/64-bit / 128-bit inicial** | PlayStation (`PS1`), Nintendo 64 (`N64`), Dreamcast, Sega Saturn |
 
 > **Fora do escopo v1.0 (Update Extra futuro):** **PlayStation 2 (`PS2`), GameCube e Nintendo Wii** **não** serão incluídos na v1.0. Esses sistemas ficam planejados para um *update extra* pós-v1.0, após a base estar madura, rápida e estável.
@@ -36,7 +36,7 @@ O **UltraOS** nasce para preencher uma lacuna no **GKD 350H Ultra**: oferecer um
 
 | Módulo | Requisitos |
 |---|---|
-| **PICO-8** | Categoria dedicada com suporte a cartuchos locais (`.p8` / `.p8.png`) e **Splore** (usando os arquivos oficiais fornecidos pelo próprio usuário). |
+| **PICO-8 (em `Jogos`)** | Integrado como plataforma dentro da categoria `Jogos` (mantendo 5 categorias XMB limpas), com suporte a cartuchos locais (`.p8` / `.p8.png`) e **Splore** (usando os arquivos oficiais fornecidos pelo próprio usuário). |
 | **Música (Hi-Fi DAP)** | Player de interface limpa projetado para o DAC **ESS ES9018K2M** (`card 0: rockchipes9018`), suportando FLAC, WAV, ALAC, OGG, MP3 e **DSD** (quando disponível no driver), saída **ALSA direta / *bit-perfect***, reprodução *gapless* e restauração de volume pós-*deep sleep*. |
 | **RetroAchievements** | Integração nativa para login, visualização de progresso por jogo/sistema, conquistas recentes, notificações discretas no shell e suporte aos modos *Softcore* e *Hardcore*. |
 | **Ports** | Suporte a **PortMaster** e ports Linux nativos, prevendo userland `aarch64` (`glibc ≥ 2.40`) e camada opcional `armhf` 32-bit em `/usr/lib32`. |
@@ -49,9 +49,9 @@ O **UltraOS** nasce para preencher uma lacuna no **GKD 350H Ultra**: oferecer um
 
 Toda a navegação é pensada para **botões físicos** (D-pad, ABXY, L1/R1, Home/Menu, Select/Start), sem depender de touchscreen:
 
-- **Barra superior de telemetria:** placa metálica `ULTRAOS`, barra espectral LED de 8 segmentos, visor OLED térmico em verde-menta (`34.2°C`), barras Wi-Fi luminosas, bateria (`%` + ícone segmentado) e relógio.
-- **Eixo horizontal (Categorias XMB):** `Jogos` · `PICO-8` · `Ports` · `Música` · `Conquistas` · `Sistema`.
-- **Eixo vertical (Itens):** lista limpa abaixo da categoria ativa (sistemas/jogos, cartuchos PICO-8, ports, faixas/álbuns, conquistas ou opções de sistema).
+- **Barra superior de telemetria:** placa metálica `ULTRAOS`, barra espectral LED de 8 segmentos, visor OLED térmico em verde-menta (`34.2°C`), barras Wi-Fi luminosas, bateria (`%` + ícone segmentado), volume e relógio.
+- **Eixo horizontal (5 categorias XMB limpas):** `Jogos` *(inclui `PICO-8` nas plataformas)* · `Ports` · `Música` · `Conquistas` · `Sistema`.
+- **Eixo vertical (Itens):** lista limpa abaixo da categoria ativa (plataformas/jogos incluindo `PICO-8`, ports, faixas/álbuns, conquistas ou opções de sistema).
 - **Painel contextual à direita:** instrumento Hi-Fi com capa/arte do item focado em moldura chanfrada, metadados técnicos OLED (sistema, resolução, fps ou formato de áudio) e barra segmentada LED de **RetroAchievements**.
 - **Barra inferior de atalhos:** legenda compacta e tátil (`[A] ABRIR/JOGAR`, `[B] VOLTAR`, `[X] FAVORITO/OPÇÕES`, `[L/R] CATEGORIA`, `[HOME] MENU RÁPIDO`).
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS a0.1 - Empacotador do bring-up Modo 1 (100% microSD)
+# UltraOS a0.2 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr
@@ -7,8 +7,8 @@
 #   out/sd-p1/ultraos/rootfs.squashfs
 #   out/sd-p1/SHA256SUMS
 #
-# Requer: python3, aarch64-linux-gnu-gcc, mksquashfs, cpio, gzip, sha256sum
-#         e um busybox estatico aarch64 em BUSYBOX_AARCH64 (ou Docker com hub).
+# Requer: python3 (+ PIL + fontes DejaVu), aarch64-linux-gnu-gcc, mksquashfs,
+#         cpio, gzip, sha256sum e busybox aarch64 (ou Docker).
 
 set -eu
 
@@ -62,7 +62,7 @@ if [ ! -f "$BB_BIN" ]; then
 fi
 
 echo "[*] Limpando area de staging em $OUT..."
-rm -rf "$SD_P1" "$INITRD_ROOT" "$ROOTFS_ROOT" "$OUT/initrd.cpio.gz" "$OUT/ultraos-bringup"
+rm -rf "$SD_P1" "$INITRD_ROOT" "$ROOTFS_ROOT" "$OUT/initrd.cpio.gz" "$OUT/ultraos-xmb" "$OUT/ultraos-bringup" "$OUT/ultraos_font.h"
 mkdir -p "$SD_P1/ultraos" "$INITRD_ROOT/ultraos" "$ROOTFS_ROOT"
 
 # 1. boot.scr
@@ -72,13 +72,19 @@ python3 "$REPO_ROOT/tools/build/mkboot.py" script \
 	--name "UltraOS $VERSION boot"
 python3 "$REPO_ROOT/tools/build/mkboot.py" verify "$SD_P1/boot.scr"
 
-# 2. ultraos-bringup (binario estatico aarch64)
-echo "[*] Compilando src/ui/ultraos-bringup.c (static aarch64)..."
-"$CC_ARM64" -O2 -Wall -Wextra -Werror -static \
-	"$REPO_ROOT/src/ui/ultraos-bringup.c" \
-	-o "$OUT/ultraos-bringup" -lm
+# 2. Atlas de fontes anti-aliased PT-BR
+echo "[*] Gerando atlas de fontes out/ultraos_font.h..."
+python3 "$REPO_ROOT/tools/build/gen-font-header.py" "$OUT/ultraos_font.h"
 
-# 3. initrd.uimg
+# 3. ultraos-xmb (binario estatico aarch64 com ALSA + SFX PS5)
+echo "[*] Compilando src/ui/ultraos-xmb.c + src/libs/ultraos_audio.c (static aarch64)..."
+"$CC_ARM64" -O2 -Wall -Wextra -Werror -static \
+	-I"$OUT" -I"$REPO_ROOT/src/libs" \
+	"$REPO_ROOT/src/ui/ultraos-xmb.c" \
+	"$REPO_ROOT/src/libs/ultraos_audio.c" \
+	-o "$OUT/ultraos-xmb" -pthread -lm
+
+# 4. initrd.uimg
 echo "[*] Montando initrd.uimg..."
 cp "$BB_BIN" "$INITRD_ROOT/ultraos/busybox"
 chmod 755 "$INITRD_ROOT/ultraos/busybox"
@@ -94,7 +100,7 @@ python3 "$REPO_ROOT/tools/build/mkboot.py" ramdisk \
 	--name "UltraOS $VERSION initrd"
 python3 "$REPO_ROOT/tools/build/mkboot.py" verify "$SD_P1/ultraos/initrd.uimg"
 
-# 4. rootfs.squashfs
+# 5. rootfs.squashfs
 echo "[*] Montando rootfs.squashfs..."
 mkdir -p \
 	"$ROOTFS_ROOT/bin" \
@@ -111,12 +117,13 @@ mkdir -p \
 	"$ROOTFS_ROOT/boot" \
 	"$ROOTFS_ROOT/emmc-flash" \
 	"$ROOTFS_ROOT/stock" \
-	"$ROOTFS_ROOT/data"
+	"$ROOTFS_ROOT/data" \
+	"$ROOTFS_ROOT/mnt/sd"
 
 cp "$BB_BIN" "$ROOTFS_ROOT/bin/busybox"
 chmod 755 "$ROOTFS_ROOT/bin/busybox"
 
-# Symlinks essenciais do BusyBox (evita depender de /bin/sh em tempo de execucao no host)
+# Symlinks relativos do BusyBox (evita resolver contra o initramfs antes do switch_root)
 for app in sh ash ls cat cp mv rm mkdir rmdir ln mount umount grep sed awk tr \
            echo printf sleep usleep hostname mkswap swapon swapoff sync reboot \
            poweroff halt dmesg ps kill uname free df clear id vi find head tail cut sort; do
@@ -128,18 +135,18 @@ done
 
 cp -a "$REPO_ROOT/rootfs/overlay/etc/." "$ROOTFS_ROOT/etc/"
 chmod 755 "$ROOTFS_ROOT/etc/init.d/rcS" "$ROOTFS_ROOT/etc/init.d/rcK"
-cp "$OUT/ultraos-bringup" "$ROOTFS_ROOT/usr/bin/ultraos-bringup"
-chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-bringup"
+cp "$OUT/ultraos-xmb" "$ROOTFS_ROOT/usr/bin/ultraos-xmb"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-xmb"
 
 mksquashfs "$ROOTFS_ROOT" "$SD_P1/ultraos/rootfs.squashfs" \
 	-comp xz -b 131072 -all-root -noappend -no-progress
 
-# 5. Checksums
+# 6. Checksums
 echo "[*] Gerando SHA256SUMS..."
 (
 	cd "$SD_P1"
 	sha256sum boot.scr ultraos/initrd.uimg ultraos/rootfs.squashfs > SHA256SUMS
 )
 
-echo "[OK] Pacote bring-up pronto em $SD_P1:"
+echo "[OK] Pacote $VERSION pronto em $SD_P1:"
 ls -lh "$SD_P1" "$SD_P1/ultraos"

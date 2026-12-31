@@ -1,7 +1,7 @@
 #!/bin/sh
-# UltraOS a0.1 - Inicializacao do userland (BusyBox rcS)
+# UltraOS a0.2 - Inicializacao do userland (BusyBox rcS)
 
-mkdir -p /proc /sys /dev/pts /tmp /run /var/log /data
+mkdir -p /proc /sys /dev/pts /tmp /run /var/log /data /mnt/sd
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
@@ -18,17 +18,32 @@ if [ -b /dev/zram0 ] && [ -w /sys/block/zram0/disksize ]; then
 	mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null || true
 fi
 
-# Tenta montar a particao de dados do microSD (/dev/mmcblk1p2), ou tmpfs se ausente
+# Persistencia segura no microSD (nunca toca no eMMC mmcblk0p2)
 data_mounted=0
 if [ -b /dev/mmcblk1p2 ]; then
 	for fstype in exfat ext4 vfat; do
 		if mount -t "$fstype" -o rw,noatime /dev/mmcblk1p2 /data 2>/dev/null; then
 			data_mounted=1
+			mkdir -p /data/roms /data/music /data/ports 2>/dev/null || true
+			mount -o bind /data /mnt/sd 2>/dev/null || true
 			echo "DATA_FS=$fstype (/dev/mmcblk1p2)" > /run/ultraos-boot.log
 			break
 		fi
 	done
 fi
+
+# Cartao FAT32 unico: remonta /boot RW, bind-monta /boot/ultraos-data em /data e /boot em /mnt/sd
+if [ "$data_mounted" -eq 0 ] && [ -d /boot ]; then
+	if mount -o remount,rw,noatime /boot 2>/dev/null; then
+		mkdir -p /boot/ultraos-data /boot/roms /boot/music /boot/ports 2>/dev/null || true
+		if mount -o bind /boot/ultraos-data /data 2>/dev/null; then
+			mount -o bind /boot /mnt/sd 2>/dev/null || true
+			data_mounted=1
+			echo "DATA_FS=vfat (/boot/ultraos-data)" > /run/ultraos-boot.log
+		fi
+	fi
+fi
+
 if [ "$data_mounted" -eq 0 ]; then
 	mount -t tmpfs -o noatime,mode=0755 tmpfs /data 2>/dev/null || true
 	echo "DATA_FS=tmpfs (fallback)" > /run/ultraos-boot.log
@@ -41,7 +56,7 @@ if [ -r /sys/block/mmcblk0/stat ]; then
 	emmc_wr="${7:-?}"
 fi
 {
-	echo "ULTRAOS_VERSION=a0.1"
+	echo "ULTRAOS_VERSION=a0.2"
 	echo "EMMC_SECTORS_WRITTEN=$emmc_wr"
 	if [ -d /stock/etc ]; then
 		echo "STOCK_RO=MOUNTED"

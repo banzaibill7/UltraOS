@@ -1,0 +1,2442 @@
+/*
+ * UltraOS a0.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ *
+ * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
+ *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
+ *   - Fontes anti-aliased PT-BR geradas por tools/build/gen-font-header.py
+ *   - 2 ondas assincronas estilo PSP (#4adede + #ff9f43->#9b6bff) configuraveis
+ *   - Audio nativo ALSA direto para DAC ESS ES9018K2M com SFX estilo PS5
+ *   - Deep Sleep real com restauracao de volume do DAC e cooldown de KEY_POWER
+ *   - Persistencia atomica em /data/ultraos.cfg e /data/favorites.txt
+ *   - Tela integrada de Diagnostico & Controles (evdev + mira TMR)
+ */
+
+#define _DEFAULT_SOURCE
+
+#include "ultraos_audio.h"
+#include "ultraos_font.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <linux/kd.h>
+#include <linux/reboot.h>
+#include <math.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define LW 1600
+#define LH 1440
+
+#define RGB(r, g, b) (0xFF000000u | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
+#define RGBA(r, g, b, a) (((uint32_t)(a) << 24) | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
+
+#define MAX_FILES 256
+#define MAX_FAVS  256
+#define MAX_NAME  96
+
+#define ICON_SZ 116
+#define DIAL_SZ 168
+
+#define CAT_COUNT 5
+enum {
+    CAT_JOGOS = 0,
+    CAT_PORTS,
+    CAT_MUSICA,
+    CAT_CONQUISTAS,
+    CAT_SISTEMA
+};
+
+static const char *CAT_LABELS[CAT_COUNT] = {
+    "JOGOS", "PORTS", "MÚSICA", "CONQUISTAS", "SISTEMA"
+};
+
+enum {
+    VIEW_XMB = 0,
+    VIEW_ROMS,
+    VIEW_DIAG,
+    VIEW_QUICK
+};
+
+enum {
+    B_UP = 0, B_DN, B_LT, B_RT,
+    B_A, B_B, B_X, B_Y,
+    B_L1, B_L2, B_R1, B_R2,
+    B_SEL, B_STA, B_HOME, B_MENU,
+    B_VOLP, B_VOLM, B_L3, B_PWR,
+    B_COUNT
+};
+
+static const char *BTN_LABELS[B_COUNT] = {
+    "UP", "DN", "LT", "RT",
+    "A", "B", "X", "Y",
+    "L1", "L2", "R1", "R2",
+    "SEL", "STA", "HOME", "MENU",
+    "VOL+", "VOL-", "L3", "PWR"
+};
+
+typedef struct {
+    const char *name;
+    const char *dir;
+    const char *badge;
+    const char *meta;
+    const char *core_hint;
+    uint32_t accent;
+    int is_pico8;
+    int count;
+} platform_t;
+
+static platform_t g_platforms[] = {
+    { "Dreamcast",        "dreamcast",     "DC",  "60 FPS · 1600×1440", "Flycast",      RGB(74, 222, 222),  0, 0 },
+    { "Sega Saturn",      "saturn",        "SAT", "60 FPS · 1600×1440", "YabaSanshiro", RGB(74, 222, 222),  0, 0 },
+    { "Nintendo 64",      "n64",           "N64", "60 FPS · 1600×1440", "Mupen64Plus",  RGB(255, 159, 67),  0, 0 },
+    { "PlayStation",      "psx",           "PS1", "60 FPS · 1600×1440", "DuckStation",  RGB(155, 107, 255), 0, 0 },
+    { "PSP",              "psp",           "PSP", "60 FPS · 1600×1440", "PPSSPP",       RGB(74, 222, 222),  0, 0 },
+    { "Nintendo DS",      "nds",           "NDS", "60 FPS · 1600×1440", "melonDS",      RGB(110, 247, 178), 0, 0 },
+    { "PICO-8",           "pico8",         "P8",  "60 FPS · 128×128",   "PICO-8 Nativo",RGB(244, 114, 182), 1, 0 },
+    { "Game Boy Advance", "gba",           "GBA", "60 FPS · 240×160",   "mGBA",         RGB(155, 107, 255), 0, 0 },
+    { "SNES",             "snes",          "SFC", "60 FPS · 256×224",   "Snes9x",       RGB(167, 139, 250), 0, 0 },
+    { "Mega Drive",       "megadrive",     "MD",  "60 FPS · 320×224",   "Genesis Plus", RGB(255, 159, 67),  0, 0 },
+    { "Sega CD",          "segacd",        "SCD", "60 FPS · 320×224",   "Genesis Plus", RGB(74, 222, 222),  0, 0 },
+    { "Sega 32X",         "sega32x",       "32X", "60 FPS · 320×224",   "PicoDrive",    RGB(244, 114, 182), 0, 0 },
+    { "Arcade (FBNeo)",   "fbneo",         "ARC", "60 FPS · ARCADE",    "FBNeo",        RGB(250, 204, 21),  0, 0 },
+    { "Neo Geo",          "neogeo",        "NEO", "60 FPS · 320×224",   "FBNeo",        RGB(251, 146, 60),  0, 0 },
+    { "PC Engine",        "pcengine",      "PCE", "60 FPS · 256×240",   "Beetle PCE",   RGB(110, 247, 178), 0, 0 },
+    { "NES",              "nes",           "NES", "60 FPS · 256×240",   "FCEUmm",       RGB(248, 113, 113), 0, 0 },
+    { "Master System",    "mastersystem",  "SMS", "60 FPS · 256×192",   "Genesis Plus", RGB(56, 189, 248),  0, 0 },
+    { "Game Boy Color",   "gbc",           "GBC", "60 FPS · 160×144",   "Gambatte",     RGB(163, 230, 53),  0, 0 },
+    { "Game Boy",         "gb",            "GB",  "60 FPS · 160×144",   "Gambatte",     RGB(110, 247, 178), 0, 0 },
+    { "Game Gear",        "gamegear",      "GG",  "60 FPS · 160×144",   "Genesis Plus", RGB(52, 211, 153),  0, 0 },
+};
+#define PLATFORM_COUNT ((int)(sizeof(g_platforms) / sizeof(g_platforms[0])))
+
+typedef struct {
+    int brightness_pct; /* 10..100 */
+    int volume_pct;     /* 0..100 */
+    int sfx_mode;       /* 0=Mudo, 1=Baixo, 2=Ligado */
+    int wave_mode;      /* 0=Desligado, 1=Suave, 2=Medio, 3=Intenso */
+    int perf_mode;      /* 0=Equilibrado, 1=Economia, 2=Performance */
+    int ra_mode;        /* 0=Softcore, 1=Hardcore */
+} config_t;
+
+typedef struct {
+    char name[MAX_NAME];
+    int is_dir;
+    int is_action;
+} file_item_t;
+
+typedef struct {
+    int buttons[B_COUNT];
+    int prev_buttons[B_COUNT];
+    int stick_x;
+    int stick_y;
+    int stick_dir_x;
+    int stick_dir_y;
+    double repeat_at[4]; /* UP, DN, LT, RT */
+
+    int view;
+    int prev_view;
+    int cat;
+    float cat_anim;
+    int sel[CAT_COUNT];
+    int scroll[CAT_COUNT];
+    int rom_sel;
+    int rom_scroll;
+    int quick_sel;
+
+    config_t cfg;
+    int cfg_dirty;
+    int offline_mock;
+
+    file_item_t rom_files[MAX_FILES];
+    int rom_count;
+    file_item_t port_files[MAX_FILES];
+    int port_count;
+    file_item_t music_files[MAX_FILES];
+    int music_count;
+    char favs[MAX_FAVS][140];
+    int fav_count;
+
+    int temp_mc;
+    int bat_pct;
+    char bat_status[24];
+    char emmc_wr[32];
+    char stock_status[24];
+    char data_fs[48];
+    char audio_info[96];
+    char clock_str[16];
+    int max_backlight;
+    int cur_backlight;
+
+    double hold_sel_sta;
+    double hold_pwr;
+    int pwr_down_seen;
+    double pwr_press_time;
+    double pwr_cooldown_until;
+
+    char toast[96];
+    double toast_until;
+    float wave_boost;
+} app_t;
+
+static volatile sig_atomic_t g_running = 1;
+static uint32_t g_bg[LW * LH];
+static uint32_t g_canvas[LW * LH];
+static uint32_t g_fb_row32[LW];
+static uint16_t g_fb_row16[LW];
+
+static uint32_t g_cat_icons[CAT_COUNT][ICON_SZ * ICON_SZ];
+static uint32_t g_dial_halo[DIAL_SZ * DIAL_SZ];
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void copy_str(char *dst, size_t sz, const char *src) {
+    if (sz == 0) return;
+    size_t i = 0;
+    while (i + 1 < sz && src[i] != '\0') {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static int read_text_file(const char *path, char *buf, size_t len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, len - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return 0;
+}
+
+static int write_text_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    if (fd < 0) return -1;
+    size_t len = strlen(text);
+    ssize_t w = write(fd, text, len);
+    close(fd);
+    return (w == (ssize_t)len) ? 0 : -1;
+}
+
+static int write_int_file(const char *path, int val) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d\n", val);
+    return write_text_file(path, buf);
+}
+
+static void show_toast(app_t *st, const char *msg, double dur_sec) {
+    copy_str(st->toast, sizeof(st->toast), msg);
+    st->toast_until = now_sec() + dur_sec;
+}
+
+/* ---------------- UTF-8 e Fontes Anti-Aliased ---------------- */
+
+static uint32_t next_utf8(const char **sp) {
+    const unsigned char *s = (const unsigned char *)(*sp);
+    if (*s == 0) return 0;
+    if (*s < 0x80) { (*sp)++; return *s; }
+    if ((*s & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(*s & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
+        (*sp) += 2;
+        return cp;
+    }
+    if ((*s & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(*s & 0x0F) << 12) |
+                      ((uint32_t)(s[1] & 0x3F) << 6) |
+                      (uint32_t)(s[2] & 0x3F);
+        (*sp) += 3;
+        return cp;
+    }
+    if ((*s & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(*s & 0x07) << 18) |
+                      ((uint32_t)(s[1] & 0x3F) << 12) |
+                      ((uint32_t)(s[2] & 0x3F) << 6) |
+                      (uint32_t)(s[3] & 0x3F);
+        (*sp) += 4;
+        return cp;
+    }
+    (*sp)++;
+    return '?';
+}
+
+static const uf_glyph_t *find_glyph(const uf_font_t *f, uint32_t cp) {
+    int lo = 0, hi = f->glyph_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        uint32_t gcp = f->glyphs[mid].codepoint;
+        if (gcp == cp) return &f->glyphs[mid];
+        if (gcp < cp) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return (cp != '?') ? find_glyph(f, '?') : &f->glyphs[0];
+}
+
+static inline uint32_t blend_px(uint32_t dst, uint8_t r, uint8_t g, uint8_t b, int alpha) {
+    if (alpha <= 0) return dst;
+    if (alpha >= 255) return RGB(r, g, b);
+    uint32_t a = (uint32_t)alpha;
+    uint32_t inv = 255u - a;
+    uint32_t dr = (dst >> 16) & 0xFFu;
+    uint32_t dg = (dst >> 8) & 0xFFu;
+    uint32_t db = dst & 0xFFu;
+    uint32_t rr = (dr * inv + (uint32_t)r * a + 128u) >> 8;
+    uint32_t rg = (dg * inv + (uint32_t)g * a + 128u) >> 8;
+    uint32_t rb = (db * inv + (uint32_t)b * a + 128u) >> 8;
+    if (rr > 255u) rr = 255u;
+    if (rg > 255u) rg = 255u;
+    if (rb > 255u) rb = 255u;
+    return RGB(rr, rg, rb);
+}
+
+static int measure_utf8(const uf_font_t *f, const char *s) {
+    int w = 0;
+    while (*s) {
+        uint32_t cp = next_utf8(&s);
+        const uf_glyph_t *g = find_glyph(f, cp);
+        if (g) w += g->xadvance;
+    }
+    return w;
+}
+
+static void draw_utf8(uint32_t *dst, const uf_font_t *f, int x, int y, const char *s, uint32_t col) {
+    uint8_t cr = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t cg = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t cb = (uint8_t)(col & 0xFFu);
+    int cx = x;
+    while (*s) {
+        uint32_t cp = next_utf8(&s);
+        const uf_glyph_t *g = find_glyph(f, cp);
+        if (!g) continue;
+        if (g->w > 0 && g->h > 0) {
+            const uint8_t *src = f->data + g->offset;
+            int gx0 = cx + g->xoff;
+            int gy0 = y + g->yoff;
+            for (int ry = 0; ry < (int)g->h; ry++) {
+                int py = gy0 + ry;
+                if (py < 0 || py >= LH) continue;
+                uint32_t *drow = dst + (size_t)py * LW;
+                const uint8_t *srow = src + (size_t)ry * g->w;
+                for (int rx = 0; rx < (int)g->w; rx++) {
+                    int px = gx0 + rx;
+                    if (px < 0 || px >= LW) continue;
+                    uint8_t a = srow[rx];
+                    if (a) drow[px] = blend_px(drow[px], cr, cg, cb, a);
+                }
+            }
+        }
+        cx += g->xadvance;
+    }
+}
+
+static void draw_utf8_centered(uint32_t *dst, const uf_font_t *f, int x, int y, int w, int h, const char *s, uint32_t col) {
+    int tw = measure_utf8(f, s);
+    int ty = y + (h - f->line_height) / 2;
+    draw_utf8(dst, f, x + (w - tw) / 2, ty, s, col);
+}
+
+static void draw_utf8_ellipsis(uint32_t *dst, const uf_font_t *f, int x, int y, int max_w, const char *s, uint32_t col) {
+    if (measure_utf8(f, s) <= max_w) {
+        draw_utf8(dst, f, x, y, s, col);
+        return;
+    }
+    char tmp[160];
+    copy_str(tmp, sizeof(tmp), s);
+    size_t len = strlen(tmp);
+    while (len > 1) {
+        /* Recua ate inicio de codepoint UTF-8 */
+        len--;
+        while (len > 0 && ((unsigned char)tmp[len] & 0xC0) == 0x80) len--;
+        char cand[164];
+        memcpy(cand, tmp, len);
+        memcpy(cand + len, "...", 4);
+        if (measure_utf8(f, cand) <= max_w) {
+            draw_utf8(dst, f, x, y, cand, col);
+            return;
+        }
+    }
+    draw_utf8(dst, f, x, y, "...", col);
+}
+
+/* ---------------- Primitivas Graficas ---------------- */
+
+static void fill_rect(uint32_t *dst, int x, int y, int w, int h, uint32_t col) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > LW) w = LW - x;
+    if (y + h > LH) h = LH - y;
+    if (w <= 0 || h <= 0) return;
+    for (int j = y; j < y + h; j++) {
+        uint32_t *row = dst + (size_t)j * LW + x;
+        for (int i = 0; i < w; i++) row[i] = col;
+    }
+}
+
+static void fill_rect_alpha(uint32_t *dst, int x, int y, int w, int h, uint32_t col, int alpha) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > LW) w = LW - x;
+    if (y + h > LH) h = LH - y;
+    if (w <= 0 || h <= 0) return;
+    uint8_t r = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t g = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t b = (uint8_t)(col & 0xFFu);
+    for (int j = y; j < y + h; j++) {
+        uint32_t *row = dst + (size_t)j * LW + x;
+        for (int i = 0; i < w; i++) row[i] = blend_px(row[i], r, g, b, alpha);
+    }
+}
+
+static void fill_round_rect_alpha(uint32_t *dst, int x, int y, int w, int h, int rad, uint32_t col, int alpha) {
+    if (w <= 0 || h <= 0) return;
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
+    uint8_t r = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t g = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t b = (uint8_t)(col & 0xFFu);
+
+    for (int j = 0; j < h; j++) {
+        int py = y + j;
+        if (py < 0 || py >= LH) continue;
+        int inset = 0;
+        if (j < rad) {
+            float dy = (float)(rad - j - 0.5f);
+            float dx = sqrtf((float)(rad * rad) - dy * dy);
+            inset = rad - (int)floorf(dx + 0.5f);
+        } else if (j >= h - rad) {
+            float dy = (float)(j - (h - rad) + 0.5f);
+            float dx = sqrtf((float)(rad * rad) - dy * dy);
+            inset = rad - (int)floorf(dx + 0.5f);
+        }
+        int x0 = x + inset;
+        int x1 = x + w - inset;
+        if (x0 < 0) x0 = 0;
+        if (x1 > LW) x1 = LW;
+        uint32_t *row = dst + (size_t)py * LW;
+        for (int px = x0; px < x1; px++) {
+            row[px] = blend_px(row[px], r, g, b, alpha);
+        }
+    }
+}
+
+static void draw_round_border(uint32_t *dst, int x, int y, int w, int h, int rad, int t, uint32_t col, int alpha) {
+    uint8_t r = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t g = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t b = (uint8_t)(col & 0xFFu);
+    float rf = (float)rad;
+    for (int j = 0; j < h; j++) {
+        int py = y + j;
+        if (py < 0 || py >= LH) continue;
+        uint32_t *row = dst + (size_t)py * LW;
+        int in_band_y = (j < t || j >= h - t);
+        for (int i = 0; i < w; i++) {
+            int px = x + i;
+            if (px < 0 || px >= LW) continue;
+            int dx = 0, dy = 0;
+            if (i < rad && j < rad) { dx = rad - i; dy = rad - j; }
+            else if (i >= w - rad && j < rad) { dx = i - (w - rad - 1); dy = rad - j; }
+            else if (i < rad && j >= h - rad) { dx = rad - i; dy = j - (h - rad - 1); }
+            else if (i >= w - rad && j >= h - rad) { dx = i - (w - rad - 1); dy = j - (h - rad - 1); }
+
+            if (dx > 0 || dy > 0) {
+                float d = sqrtf((float)(dx * dx + dy * dy));
+                if (d >= rf - (float)t - 0.5f && d <= rf + 0.5f) {
+                    row[px] = blend_px(row[px], r, g, b, alpha);
+                }
+            } else if (in_band_y || i < t || i >= w - t) {
+                row[px] = blend_px(row[px], r, g, b, alpha);
+            }
+        }
+    }
+}
+
+static void draw_circle_aa(uint32_t *dst, int cx, int cy, float rad, uint32_t col, int alpha) {
+    uint8_t r = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t g = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t b = (uint8_t)(col & 0xFFu);
+    int ir = (int)ceilf(rad) + 1;
+    for (int dy = -ir; dy <= ir; dy++) {
+        int py = cy + dy;
+        if (py < 0 || py >= LH) continue;
+        for (int dx = -ir; dx <= ir; dx++) {
+            int px = cx + dx;
+            if (px < 0 || px >= LW) continue;
+            float d = sqrtf((float)(dx * dx + dy * dy));
+            if (d <= rad - 0.5f) {
+                dst[(size_t)py * LW + px] = blend_px(dst[(size_t)py * LW + px], r, g, b, alpha);
+            } else if (d < rad + 0.5f) {
+                int a = (int)((rad + 0.5f - d) * (float)alpha);
+                dst[(size_t)py * LW + px] = blend_px(dst[(size_t)py * LW + px], r, g, b, a);
+            }
+        }
+    }
+}
+
+static void blit_rgba(uint32_t *dst, int dx, int dy, const uint32_t *src, int sw, int sh, int tint_active, uint32_t tint_col) {
+    uint8_t tr = (uint8_t)((tint_col >> 16) & 0xFFu);
+    uint8_t tg = (uint8_t)((tint_col >> 8) & 0xFFu);
+    uint8_t tb = (uint8_t)(tint_col & 0xFFu);
+    for (int sy = 0; sy < sh; sy++) {
+        int py = dy + sy;
+        if (py < 0 || py >= LH) continue;
+        uint32_t *drow = dst + (size_t)py * LW;
+        const uint32_t *srow = src + (size_t)sy * sw;
+        for (int sx = 0; sx < sw; sx++) {
+            int px = dx + sx;
+            if (px < 0 || px >= LW) continue;
+            uint32_t p = srow[sx];
+            int a = (int)((p >> 24) & 0xFFu);
+            if (!a) continue;
+            uint8_t r = (uint8_t)((p >> 16) & 0xFFu);
+            uint8_t g = (uint8_t)((p >> 8) & 0xFFu);
+            uint8_t b = (uint8_t)(p & 0xFFu);
+            if (tint_active) {
+                r = (uint8_t)((r * 3 + tr) / 4);
+                g = (uint8_t)((g * 3 + tg) / 4);
+                b = (uint8_t)((b * 3 + tb) / 4);
+            }
+            drow[px] = blend_px(drow[px], r, g, b, a);
+        }
+    }
+}
+
+static void draw_bevel_panel(uint32_t *dst, int x, int y, int w, int h, int rad, uint32_t bg, int bg_alpha) {
+    fill_round_rect_alpha(dst, x + 4, y + 6, w, h, rad, RGB(4, 6, 8), 115);
+    fill_round_rect_alpha(dst, x, y, w, h, rad, bg, bg_alpha);
+    draw_round_border(dst, x, y, w, h, rad, 2, RGB(78, 88, 102), 205);
+    draw_round_border(dst, x + 2, y + 2, w - 4, h - 4, (rad > 2 ? rad - 2 : 0), 1, RGB(14, 17, 22), 190);
+}
+
+/* ---------------- Assets Procedurais (Chassi, Dial e Icones Metalicos) ---------------- */
+
+static void build_background(void) {
+    for (int y = 0; y < LH; y++) {
+        double ty = (double)y / (double)(LH - 1);
+        /* Grafite anodizado fosco #20242c -> #14171c -> #0d0f13 */
+        double base_r = 32.0 - ty * 19.0;
+        double base_g = 36.0 - ty * 21.0;
+        double base_b = 43.0 - ty * 24.0;
+        int grain = ((y * 37) % 5 == 0) ? 2 : (((y * 17) % 7 == 0) ? -2 : (((y * 11) % 3 == 0) ? 1 : 0));
+        uint32_t *row = g_bg + (size_t)y * LW;
+        for (int x = 0; x < LW; x++) {
+            double nx = ((double)x - LW * 0.5) / (LW * 0.5);
+            double ny = ((double)y - LH * 0.45) / (LH * 0.65);
+            double vig = 1.0 - 0.22 * (nx * nx + ny * ny);
+            if (vig < 0.72) vig = 0.72;
+            int r = (int)(base_r * vig) + grain;
+            int g = (int)(base_g * vig) + grain;
+            int b = (int)(base_b * vig) + grain;
+            if (r < 8) r = 8;
+            if (r > 255) r = 255;
+            if (g < 10) g = 10;
+            if (g > 255) g = 255;
+            if (b < 12) b = 12;
+            if (b > 255) b = 255;
+            row[x] = RGB(r, g, b);
+        }
+    }
+
+    /* Deck superior segmentado Hi-Fi (y=0..146) */
+    for (int y = 0; y < 146; y++) {
+        double t = (double)y / 145.0;
+        int r = (int)(36.0 - t * 14.0) + (((y * 13) % 5 == 0) ? 1 : 0);
+        int g = (int)(40.0 - t * 15.0) + (((y * 13) % 5 == 0) ? 1 : 0);
+        int b = (int)(47.0 - t * 16.0) + (((y * 13) % 5 == 0) ? 1 : 0);
+        uint32_t *row = g_bg + (size_t)y * LW;
+        uint32_t c = RGB(r, g, b);
+        for (int x = 0; x < LW; x++) row[x] = c;
+    }
+    fill_rect(g_bg, 0, 146, LW, 2, RGB(10, 12, 16));
+    fill_rect(g_bg, 0, 148, LW, 2, RGB(60, 68, 80));
+    fill_rect(g_bg, 0, 150, LW, 1, RGB(16, 19, 25));
+
+    /* Divisores verticais dos 4 modulos do deck */
+    const int divs[3] = {418, 728, 1068};
+    for (int i = 0; i < 3; i++) {
+        fill_rect(g_bg, divs[i] - 1, 0, 2, 146, RGB(10, 12, 16));
+        fill_rect(g_bg, divs[i] + 1, 0, 1, 146, RGB(66, 74, 86));
+    }
+
+    /* Modulo 1: Placa metalica escovada ULTRAOS com 4 rebites */
+    fill_round_rect_alpha(g_bg, 38, 28, 342, 92, 14, RGB(8, 10, 14), 220);
+    for (int y = 0; y < 86; y++) {
+        double ty = (double)y / 85.0;
+        int v = (int)(134.0 - ty * 36.0) + (((y * 19) % 3 == 0) ? 4 : -2);
+        fill_rect(g_bg, 41, 30 + y, 336, 1, RGB(v, v + 6, v + 14));
+    }
+    draw_round_border(g_bg, 41, 30, 336, 86, 12, 2, RGB(44, 50, 58), 255);
+    draw_round_border(g_bg, 43, 32, 332, 82, 10, 1, RGB(192, 200, 212), 140);
+    const int rv_x[4] = {58, 360, 58, 360};
+    const int rv_y[4] = {47, 47, 99, 99};
+    for (int i = 0; i < 4; i++) {
+        draw_circle_aa(g_bg, rv_x[i], rv_y[i], 6.0f, RGB(28, 32, 38), 255);
+        draw_circle_aa(g_bg, rv_x[i] - 1, rv_y[i] - 1, 3.0f, RGB(96, 104, 116), 210);
+    }
+
+    /* Modulo 2: Moldura da barra espectral LED */
+    draw_bevel_panel(g_bg, 444, 34, 258, 78, 12, RGB(12, 15, 20), 255);
+
+    /* Modulo 3: Moldura OLED termica */
+    draw_bevel_panel(g_bg, 754, 24, 288, 98, 14, RGB(8, 14, 17), 255);
+    fill_round_rect_alpha(g_bg, 762, 32, 272, 82, 10, RGB(5, 10, 13), 255);
+
+    /* Modulo 4: Moldura OLED status */
+    draw_bevel_panel(g_bg, 1094, 24, 480, 98, 14, RGB(10, 14, 19), 240);
+}
+
+static void build_dial_halo(void) {
+    int c = DIAL_SZ / 2;
+    for (int y = 0; y < DIAL_SZ; y++) {
+        for (int x = 0; x < DIAL_SZ; x++) {
+            float dx = (float)(x - c);
+            float dy = (float)(y - c);
+            float d = sqrtf(dx * dx + dy * dy);
+            float ang = atan2f(dy, dx);
+            /* Degrade ciano (esquerda) -> ambar (direita) */
+            float mix = 0.5f + 0.5f * cosf(ang);
+            float hr = 74.0f * (1.0f - mix) + 255.0f * mix;
+            float hg = 222.0f * (1.0f - mix) + 159.0f * mix;
+            float hb = 222.0f * (1.0f - mix) + 67.0f * mix;
+
+            if (d >= 57.0f && d <= 83.0f) {
+                float glow = 1.0f - fabsf(d - 63.5f) / 18.0f;
+                if (glow < 0.0f) glow = 0.0f;
+                glow = powf(glow, 1.8f);
+                int a = (int)(glow * 235.0f);
+                if (d >= 59.5f && d <= 66.5f) a = 250;
+                g_dial_halo[y * DIAL_SZ + x] = RGBA((uint8_t)hr, (uint8_t)hg, (uint8_t)hb, (uint8_t)a);
+            } else if (d < 57.0f) {
+                /* Disco metalico escovado radialmente */
+                float sheen = 0.5f + 0.5f * cosf(ang * 2.0f - 0.8f);
+                float rim = (d > 51.0f) ? 0.62f : 1.0f;
+                float edge = (d > 54.0f) ? (1.0f - (d - 54.0f) / 3.0f) : 1.0f;
+                int base = (int)((64.0f + sheen * 56.0f + (1.0f - d / 57.0f) * 28.0f) * rim);
+                int ring = (d > 46.0f && d < 48.0f) ? -14 : (((int)d % 4 == 0) ? 5 : 0);
+                int r = base + ring;
+                int g = base + ring + 4;
+                int b = base + ring + 10;
+                if (r < 0) r = 0;
+                if (r > 235) r = 235;
+                if (g < 0) g = 0;
+                if (g > 240) g = 240;
+                if (b < 0) b = 0;
+                if (b > 248) b = 248;
+                g_dial_halo[y * DIAL_SZ + x] = RGBA(r, g, b, (uint8_t)(edge * 245.0f));
+            } else {
+                g_dial_halo[y * DIAL_SZ + x] = 0;
+            }
+        }
+    }
+}
+
+static void icon_px(uint32_t *buf, int x, int y, uint32_t col) {
+    if (x < 0 || x >= ICON_SZ || y < 0 || y >= ICON_SZ) return;
+    buf[y * ICON_SZ + x] = col;
+}
+
+static void icon_rect(uint32_t *buf, int x, int y, int w, int h, uint32_t c_top, uint32_t c_bot) {
+    for (int j = 0; j < h; j++) {
+        float t = (h > 1) ? (float)j / (float)(h - 1) : 0.0f;
+        uint8_t r = (uint8_t)(((c_top >> 16) & 0xFF) * (1.0f - t) + ((c_bot >> 16) & 0xFF) * t);
+        uint8_t g = (uint8_t)(((c_top >> 8) & 0xFF) * (1.0f - t) + ((c_bot >> 8) & 0xFF) * t);
+        uint8_t b = (uint8_t)((c_top & 0xFF) * (1.0f - t) + (c_bot & 0xFF) * t);
+        for (int i = 0; i < w; i++) icon_px(buf, x + i, y + j, RGBA(r, g, b, 255));
+    }
+}
+
+static void icon_circle(uint32_t *buf, int cx, int cy, float rad, uint32_t col) {
+    int ir = (int)ceilf(rad) + 1;
+    uint8_t src_a = (uint8_t)((col >> 24) & 0xFFu);
+    for (int dy = -ir; dy <= ir; dy++) {
+        for (int dx = -ir; dx <= ir; dx++) {
+            float d = sqrtf((float)(dx * dx + dy * dy));
+            if (d <= rad + 0.5f) {
+                if (src_a == 0) {
+                    if (d <= rad) icon_px(buf, cx + dx, cy + dy, 0);
+                } else {
+                    float aa = (d <= rad - 0.5f) ? 1.0f : (rad + 0.5f - d);
+                    uint8_t a = (uint8_t)(aa * (float)src_a);
+                    if (a > 8) icon_px(buf, cx + dx, cy + dy, (col & 0x00FFFFFFu) | ((uint32_t)a << 24));
+                }
+            }
+        }
+    }
+}
+
+static void icon_cube(uint32_t *buf, int cx, int cy, int s) {
+    /* Cubo isometrico metalico chanfrado */
+    for (int y = -s; y <= s; y++) {
+        for (int x = -s; x <= s; x++) {
+            int ax = abs(x);
+            if (y <= 0 && ax <= s && (-y) <= s && (ax + (-y) * 2) <= s * 2) {
+                int top_y = cy - s / 2 + y / 2;
+                int top_x = cx + x;
+                if (y <= 0 && (ax / 2 + abs(y + s / 2)) <= s / 2) {
+                    (void)top_y; (void)top_x;
+                }
+            }
+        }
+    }
+    /* Desenho exato das 3 faces do cubo */
+    int hw = s, hh = s / 2, h = s;
+    for (int y = -hh; y <= hh; y++) {
+        int span = (hw * (hh - abs(y))) / hh;
+        for (int x = -span; x <= span; x++) {
+            int v = 198 - (y + hh) * 30 / (2 * hh + 1);
+            icon_px(buf, cx + x, cy - hh + y, RGBA(v, v + 6, v + 14, 255));
+        }
+    }
+    for (int x = -hw; x <= 0; x++) {
+        int y0 = (hw + x) * hh / hw;
+        for (int y = 0; y < h; y++) {
+            int v = 148 - y * 28 / h;
+            icon_px(buf, cx + x, cy - hh + y0 + y, RGBA(v, v + 5, v + 12, 255));
+        }
+    }
+    for (int x = 1; x <= hw; x++) {
+        int y0 = (hw - x) * hh / hw;
+        for (int y = 0; y < h; y++) {
+            int v = 96 - y * 22 / h;
+            icon_px(buf, cx + x, cy - hh + y0 + y, RGBA(v, v + 5, v + 12, 255));
+        }
+    }
+}
+
+static void build_cat_icons(void) {
+    memset(g_cat_icons, 0, sizeof(g_cat_icons));
+
+    /* 0: JOGOS — Controle/disco metalico minimalista */
+    uint32_t *g = g_cat_icons[CAT_JOGOS];
+    icon_circle(g, 38, 60, 20.0f, RGBA(180, 188, 200, 255));
+    icon_circle(g, 78, 60, 20.0f, RGBA(158, 166, 178, 255));
+    icon_rect(g, 38, 40, 40, 32, RGBA(196, 204, 214, 255), RGBA(130, 138, 150, 255));
+    icon_rect(g, 34, 51, 16, 6, RGBA(32, 38, 46, 255), RGBA(22, 26, 32, 255));
+    icon_rect(g, 39, 46, 6, 16, RGBA(32, 38, 46, 255), RGBA(22, 26, 32, 255));
+    icon_circle(g, 76, 51, 4.0f, RGBA(74, 222, 222, 255));
+    icon_circle(g, 83, 58, 4.0f, RGBA(255, 159, 67, 255));
+    icon_circle(g, 76, 65, 4.0f, RGBA(220, 226, 236, 255));
+    icon_circle(g, 69, 58, 4.0f, RGBA(155, 107, 255, 255));
+
+    /* 1: PORTS — 3 cubos isometricos (igual ao mockup!) */
+    uint32_t *p = g_cat_icons[CAT_PORTS];
+    icon_cube(p, 58, 36, 19);
+    icon_cube(p, 38, 68, 19);
+    icon_cube(p, 78, 68, 19);
+
+    /* 2: MUSICA — Colcheia dupla metalica */
+    uint32_t *m = g_cat_icons[CAT_MUSICA];
+    icon_rect(m, 42, 26, 9, 58, RGBA(210, 218, 228, 255), RGBA(126, 136, 150, 255));
+    icon_rect(m, 80, 19, 9, 56, RGBA(210, 218, 228, 255), RGBA(126, 136, 150, 255));
+    for (int x = 42; x <= 88; x++) {
+        int y0 = 26 - (x - 42) * 8 / 46;
+        icon_rect(m, x, y0, 1, 12, RGBA(222, 228, 238, 255), RGBA(150, 158, 172, 255));
+    }
+    icon_circle(m, 37, 83, 12.0f, RGBA(200, 208, 220, 255));
+    icon_circle(m, 75, 76, 12.0f, RGBA(184, 194, 206, 255));
+
+    /* 3: CONQUISTAS — Trofeu metalico */
+    uint32_t *t = g_cat_icons[CAT_CONQUISTAS];
+    for (int y = 26; y <= 62; y++) {
+        float ty = (float)(y - 26) / 36.0f;
+        int hw = (int)(26.0f * (1.0f - 0.55f * ty * ty));
+        int v = (int)(218.0f - ty * 72.0f);
+        for (int x = -hw; x <= hw; x++) {
+            float sh = 1.0f - 0.25f * fabsf((float)x / (float)(hw + 1));
+            icon_px(t, 58 + x, y, RGBA((int)(v * sh), (int)((v + 4) * sh), (int)((v + 12) * sh), 255));
+        }
+    }
+    /* Alcas */
+    icon_circle(t, 30, 42, 10.0f, RGBA(168, 176, 190, 255));
+    icon_circle(t, 30, 42, 6.0f, RGBA(0, 0, 0, 0));
+    icon_circle(t, 86, 42, 10.0f, RGBA(168, 176, 190, 255));
+    icon_circle(t, 86, 42, 6.0f, RGBA(0, 0, 0, 0));
+    icon_rect(t, 52, 62, 12, 18, RGBA(170, 178, 190, 255), RGBA(116, 124, 138, 255));
+    icon_rect(t, 38, 80, 40, 10, RGBA(194, 202, 214, 255), RGBA(112, 120, 134, 255));
+
+    /* 4: SISTEMA — Engrenagem metalica */
+    uint32_t *s = g_cat_icons[CAT_SISTEMA];
+    for (int y = 0; y < ICON_SZ; y++) {
+        for (int x = 0; x < ICON_SZ; x++) {
+            float dx = (float)(x - 58);
+            float dy = (float)(y - 58);
+            float d = sqrtf(dx * dx + dy * dy);
+            float ang = atan2f(dy, dx);
+            float tooth = cosf(ang * 8.0f);
+            float outer = (tooth > 0.25f) ? 40.0f : 31.0f;
+            if (d <= outer && d >= 14.0f) {
+                float grad = 1.0f - (float)(y - 20) / 80.0f;
+                int v = (int)(120.0f + grad * 90.0f);
+                if (v < 88) v = 88;
+                if (v > 224) v = 224;
+                s[y * ICON_SZ + x] = RGBA(v, v + 5, v + 12, 255);
+            }
+        }
+    }
+}
+
+/* ---------------- Persistencia (/data/ultraos.cfg & favorites.txt) ---------------- */
+
+static void apply_perf_mode(int mode, int offline) {
+    if (offline) return;
+    const char *gov = (mode == 1) ? "powersave" : ((mode == 2) ? "performance" : "schedutil");
+    write_text_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", gov);
+    write_text_file("/sys/devices/system/cpu/cpufreq/policy4/scaling_governor", gov);
+}
+
+static void apply_backlight_pct(app_t *st, int pct) {
+    if (pct < 10) pct = 10;
+    if (pct > 100) pct = 100;
+    st->cfg.brightness_pct = pct;
+    int maxb = (st->max_backlight > 0) ? st->max_backlight : 255;
+    int raw = (pct * maxb + 50) / 100;
+    if (raw < 10) raw = 10;
+    if (raw > maxb) raw = maxb;
+    st->cur_backlight = raw;
+    if (!st->offline_mock) {
+        write_int_file("/sys/class/backlight/backlight/brightness", raw);
+    }
+}
+
+static void load_config(app_t *st) {
+    st->cfg.brightness_pct = 75;
+    st->cfg.volume_pct = 65;
+    st->cfg.sfx_mode = 2;
+    st->cfg.wave_mode = 2;
+    st->cfg.perf_mode = 0;
+    st->cfg.ra_mode = 0;
+
+    if (st->offline_mock) return;
+
+    FILE *fp = fopen("/data/ultraos.cfg", "r");
+    if (!fp) return;
+    char line[128];
+    while (fgets(line, sizeof(line), fp)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        int v = atoi(eq + 1);
+        if (strcmp(line, "brightness_pct") == 0) st->cfg.brightness_pct = v;
+        else if (strcmp(line, "volume_pct") == 0) st->cfg.volume_pct = v;
+        else if (strcmp(line, "sfx_mode") == 0) st->cfg.sfx_mode = v;
+        else if (strcmp(line, "wave_mode") == 0) st->cfg.wave_mode = v;
+        else if (strcmp(line, "perf_mode") == 0) st->cfg.perf_mode = v;
+        else if (strcmp(line, "ra_mode") == 0) st->cfg.ra_mode = v;
+    }
+    fclose(fp);
+
+    if (st->cfg.brightness_pct < 10) st->cfg.brightness_pct = 10;
+    if (st->cfg.brightness_pct > 100) st->cfg.brightness_pct = 100;
+    if (st->cfg.volume_pct < 0) st->cfg.volume_pct = 0;
+    if (st->cfg.volume_pct > 100) st->cfg.volume_pct = 100;
+    if (st->cfg.sfx_mode < 0 || st->cfg.sfx_mode > 2) st->cfg.sfx_mode = 2;
+    if (st->cfg.wave_mode < 0 || st->cfg.wave_mode > 3) st->cfg.wave_mode = 2;
+    if (st->cfg.perf_mode < 0 || st->cfg.perf_mode > 2) st->cfg.perf_mode = 0;
+    if (st->cfg.ra_mode < 0 || st->cfg.ra_mode > 1) st->cfg.ra_mode = 0;
+}
+
+static void save_config(app_t *st) {
+    if (st->offline_mock) { st->cfg_dirty = 0; return; }
+    const char *tmp = "/data/ultraos.cfg.tmp";
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     "brightness_pct=%d\nvolume_pct=%d\nsfx_mode=%d\n"
+                     "wave_mode=%d\nperf_mode=%d\nra_mode=%d\n",
+                     st->cfg.brightness_pct, st->cfg.volume_pct,
+                     st->cfg.sfx_mode, st->cfg.wave_mode,
+                     st->cfg.perf_mode, st->cfg.ra_mode);
+    if (write(fd, buf, (size_t)n) == n) {
+        fsync(fd);
+        close(fd);
+        rename(tmp, "/data/ultraos.cfg");
+        sync();
+    } else {
+        close(fd);
+    }
+    st->cfg_dirty = 0;
+}
+
+static void load_favorites(app_t *st) {
+    st->fav_count = 0;
+    if (st->offline_mock) return;
+    FILE *fp = fopen("/data/favorites.txt", "r");
+    if (!fp) return;
+    char line[140];
+    while (fgets(line, sizeof(line), fp) && st->fav_count < MAX_FAVS) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (l > 0) copy_str(st->favs[st->fav_count++], sizeof(st->favs[0]), line);
+    }
+    fclose(fp);
+}
+
+static void save_favorites(const app_t *st) {
+    if (st->offline_mock) return;
+    const char *tmp = "/data/favorites.txt.tmp";
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    for (int i = 0; i < st->fav_count; i++) {
+        size_t l = strlen(st->favs[i]);
+        if (write(fd, st->favs[i], l) != (ssize_t)l || write(fd, "\n", 1) != 1) break;
+    }
+    fsync(fd);
+    close(fd);
+    rename(tmp, "/data/favorites.txt");
+    sync();
+}
+
+static int is_favorite(const app_t *st, const char *dir, const char *name) {
+    char key[140];
+    snprintf(key, sizeof(key), "%s/%s", dir, name);
+    for (int i = 0; i < st->fav_count; i++) {
+        if (strcmp(st->favs[i], key) == 0) return 1;
+    }
+    return 0;
+}
+
+static int toggle_favorite(app_t *st, const char *dir, const char *name) {
+    char key[140];
+    snprintf(key, sizeof(key), "%s/%s", dir, name);
+    for (int i = 0; i < st->fav_count; i++) {
+        if (strcmp(st->favs[i], key) == 0) {
+            for (int j = i; j + 1 < st->fav_count; j++) {
+                copy_str(st->favs[j], sizeof(st->favs[0]), st->favs[j + 1]);
+            }
+            st->fav_count--;
+            save_favorites(st);
+            return 0;
+        }
+    }
+    if (st->fav_count < MAX_FAVS) {
+        copy_str(st->favs[st->fav_count++], sizeof(st->favs[0]), key);
+        save_favorites(st);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------------- Scanner de Arquivos (/mnt/sd) ---------------- */
+
+static int has_ext_ci(const char *name, const char *ext) {
+    size_t nl = strlen(name);
+    size_t el = strlen(ext);
+    if (nl < el) return 0;
+    return strcasecmp(name + nl - el, ext) == 0;
+}
+
+static int cmp_file_item(const void *a, const void *b) {
+    const file_item_t *fa = (const file_item_t *)a;
+    const file_item_t *fb = (const file_item_t *)b;
+    return strcasecmp(fa->name, fb->name);
+}
+
+static int is_valid_rom(const char *name, int is_pico8) {
+    if (name[0] == '.') return 0;
+    if (is_pico8) {
+        return has_ext_ci(name, ".p8") || has_ext_ci(name, ".p8.png");
+    }
+    if (strcasecmp(name, "gamelist.xml") == 0) return 0;
+    if (has_ext_ci(name, ".xml") || has_ext_ci(name, ".txt") ||
+        has_ext_ci(name, ".md")  || has_ext_ci(name, ".png") ||
+        has_ext_ci(name, ".jpg") || has_ext_ci(name, ".jpeg") ||
+        has_ext_ci(name, ".srm") || has_ext_ci(name, ".sav") ||
+        has_ext_ci(name, ".state") || has_ext_ci(name, ".mp4")) {
+        return 0;
+    }
+    return 1;
+}
+
+static int scan_folder(const char *path, file_item_t *out, int max_out, int mode) {
+    /* mode: 0=roms, 1=pico8, 2=ports, 3=music */
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && n < max_out) {
+        const char *nm = ent->d_name;
+        if (nm[0] == '.') continue;
+        if (mode <= 1) {
+            if (strcmp(nm, "images") == 0 || strcmp(nm, "manuals") == 0 ||
+                strcmp(nm, "videos") == 0 || strcmp(nm, "media") == 0) continue;
+            if (!is_valid_rom(nm, mode == 1)) continue;
+        } else if (mode == 2) {
+            if (!has_ext_ci(nm, ".sh")) {
+                char sub[512];
+                snprintf(sub, sizeof(sub), "%s/%s", path, nm);
+                struct stat stbuf;
+                if (stat(sub, &stbuf) != 0 || !S_ISDIR(stbuf.st_mode)) continue;
+            }
+        } else if (mode == 3) {
+            if (!(has_ext_ci(nm, ".flac") || has_ext_ci(nm, ".wav") ||
+                  has_ext_ci(nm, ".mp3")  || has_ext_ci(nm, ".ogg") ||
+                  has_ext_ci(nm, ".m4a")  || has_ext_ci(nm, ".dsf"))) {
+                continue;
+            }
+        }
+        copy_str(out[n].name, sizeof(out[n].name), nm);
+        out[n].is_dir = 0;
+        out[n].is_action = 0;
+        n++;
+    }
+    closedir(d);
+    if (n > 1) qsort(out, (size_t)n, sizeof(file_item_t), cmp_file_item);
+    return n;
+}
+
+static void scan_all_media(app_t *st) {
+    if (st->offline_mock) {
+        for (int i = 0; i < PLATFORM_COUNT; i++) g_platforms[i].count = 0;
+        g_platforms[0].count = 14;
+        g_platforms[1].count = 23;
+        g_platforms[2].count = 18;
+        g_platforms[3].count = 31;
+        g_platforms[4].count = 12;
+        g_platforms[5].count = 9;
+        g_platforms[6].count = 42; /* PICO-8 */
+        g_platforms[7].count = 65;
+        g_platforms[8].count = 88;
+        st->port_count = 1;
+        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (chega na fase a0.3)");
+        st->port_files[0].is_action = 1;
+        st->music_count = 1;
+        copy_str(st->music_files[0].name, MAX_NAME, "Testar DAC ESS ES9018K2M");
+        st->music_files[0].is_action = 1;
+        return;
+    }
+
+    char path[256];
+    file_item_t tmp[MAX_FILES];
+    for (int i = 0; i < PLATFORM_COUNT; i++) {
+        snprintf(path, sizeof(path), "/mnt/sd/roms/%s", g_platforms[i].dir);
+        int cnt = scan_folder(path, tmp, MAX_FILES, g_platforms[i].is_pico8 ? 1 : 0);
+        if (cnt == 0 && strcmp(g_platforms[i].dir, "megadrive") == 0) {
+            cnt = scan_folder("/mnt/sd/roms/genesis", tmp, MAX_FILES, 0);
+        }
+        g_platforms[i].count = cnt;
+    }
+
+    st->port_count = 1;
+    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase a0.3)");
+    st->port_files[0].is_action = 1;
+    int pc = scan_folder("/mnt/sd/ports", st->port_files + 1, MAX_FILES - 1, 2);
+    st->port_count += pc;
+
+    st->music_count = 1;
+    copy_str(st->music_files[0].name, MAX_NAME, "Testar DAC ESS ES9018K2M");
+    st->music_files[0].is_action = 1;
+    int mc = scan_folder("/mnt/sd/music", st->music_files + 1, MAX_FILES - 1, 3);
+    st->music_count += mc;
+}
+
+static void open_platform_roms(app_t *st, int p_idx) {
+    if (st->offline_mock) return;
+    char path[256];
+    snprintf(path, sizeof(path), "/mnt/sd/roms/%s", g_platforms[p_idx].dir);
+    st->rom_count = scan_folder(path, st->rom_files, MAX_FILES, g_platforms[p_idx].is_pico8 ? 1 : 0);
+    if (st->rom_count == 0 && strcmp(g_platforms[p_idx].dir, "megadrive") == 0) {
+        st->rom_count = scan_folder("/mnt/sd/roms/genesis", st->rom_files, MAX_FILES, 0);
+    }
+    g_platforms[p_idx].count = st->rom_count;
+    st->rom_sel = 0;
+    st->rom_scroll = 0;
+    st->view = VIEW_ROMS;
+}
+
+/* ---------------- Telemetria ---------------- */
+
+static void refresh_telemetry(app_t *st) {
+    ultraos_audio_get_info(st->audio_info, sizeof(st->audio_info));
+
+    if (st->offline_mock) {
+        st->temp_mc = 34200;
+        st->bat_pct = 88;
+        copy_str(st->bat_status, sizeof(st->bat_status), "Discharging");
+        copy_str(st->emmc_wr, sizeof(st->emmc_wr), "0");
+        copy_str(st->stock_status, sizeof(st->stock_status), "RO MOUNTED");
+        copy_str(st->data_fs, sizeof(st->data_fs), "vfat (/boot/ultraos-data)");
+        copy_str(st->clock_str, sizeof(st->clock_str), "19:42");
+        st->max_backlight = 255;
+        st->cur_backlight = 191;
+        return;
+    }
+
+    char buf[256];
+    if (read_text_file("/sys/class/thermal/thermal_zone0/temp", buf, sizeof(buf)) == 0) {
+        st->temp_mc = atoi(buf);
+    }
+    if (read_text_file("/sys/class/power_supply/battery/capacity", buf, sizeof(buf)) == 0) {
+        st->bat_pct = atoi(buf);
+    }
+    if (read_text_file("/sys/class/power_supply/battery/status", buf, sizeof(buf)) == 0) {
+        copy_str(st->bat_status, sizeof(st->bat_status), buf);
+    }
+    if (read_text_file("/sys/block/mmcblk0/stat", buf, sizeof(buf)) == 0) {
+        char *p = buf;
+        int field = 0;
+        char tok[32] = "?";
+        while (*p) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            char *s = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            field++;
+            if (field == 7) {
+                size_t l = (size_t)(p - s);
+                if (l >= sizeof(tok)) l = sizeof(tok) - 1;
+                memcpy(tok, s, l);
+                tok[l] = '\0';
+                break;
+            }
+        }
+        copy_str(st->emmc_wr, sizeof(st->emmc_wr), tok);
+    }
+    copy_str(st->stock_status, sizeof(st->stock_status),
+             (access("/stock/etc/os-release", R_OK) == 0) ? "RO MOUNTED" : "ABSENT");
+
+    if (read_text_file("/sys/class/backlight/backlight/max_brightness", buf, sizeof(buf)) == 0) {
+        int m = atoi(buf);
+        if (m > 0) st->max_backlight = m;
+    }
+    if (read_text_file("/sys/class/backlight/backlight/brightness", buf, sizeof(buf)) == 0) {
+        st->cur_backlight = atoi(buf);
+    }
+    if (read_text_file("/run/ultraos-boot.log", buf, sizeof(buf)) == 0) {
+        char *line = strstr(buf, "DATA_FS=");
+        if (line) {
+            line += 8;
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = '\0';
+            copy_str(st->data_fs, sizeof(st->data_fs), line);
+        }
+    }
+
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    snprintf(st->clock_str, sizeof(st->clock_str), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+}
+
+/* ---------------- Renderizacao: Ondas PSP e Componentes ---------------- */
+
+static void draw_psp_waves(uint32_t *dst, double t, int wave_mode, float boost) {
+    if (wave_mode <= 0) return;
+    float intensity = (wave_mode == 1) ? 0.55f : ((wave_mode == 3) ? 1.40f : 1.0f);
+    intensity += boost * 0.25f;
+
+    for (int x = 0; x < LW; x++) {
+        double nx = (double)x / (double)LW;
+
+        /* Onda 1: Ciano/agua (#4adede) */
+        double y1c = LH * 0.62
+            + sin(nx * 2.0 * M_PI * 1.06 + t * 0.58 + 0.3) * 116.0
+            + sin(nx * 2.0 * M_PI * 2.08 - t * 0.34 + 1.1) * 32.0;
+        double th1 = 165.0 + sin(nx * 2.0 * M_PI * 1.32 + t * 0.41) * 52.0;
+        int y1_top = (int)(y1c - th1 * 0.5);
+        int y1_bot = (int)(y1c + th1 * 0.5);
+        if (y1_top < 360) y1_top = 360;
+        if (y1_bot >= LH - 104) y1_bot = LH - 105;
+        for (int y = y1_top; y <= y1_bot; y++) {
+            double u = (double)(y - (y1c - th1 * 0.5)) / th1;
+            double a_f = (1.0 - fabs(u - 0.16) * 1.18) * 54.0;
+            if (u < 0.025) a_f = 185.0;
+            else if (u < 0.055) a_f = 95.0;
+            int alpha = (int)(a_f * intensity);
+            if (alpha > 220) alpha = 220;
+            if (alpha > 0) {
+                dst[(size_t)y * LW + x] = blend_px(dst[(size_t)y * LW + x], 74, 222, 222, alpha);
+            }
+        }
+
+        /* Onda 2: Degrade ambar (#ff9f43) -> violeta (#9b6bff) */
+        double y2c = LH * 0.67
+            + sin(nx * 2.0 * M_PI * 0.90 - t * 0.47 + 2.4) * 110.0
+            + sin(nx * 2.0 * M_PI * 1.72 + t * 0.66 + 1.6) * 34.0;
+        double th2 = 148.0 + sin(nx * 2.0 * M_PI * 1.14 - t * 0.31 + 0.9) * 44.0;
+        uint8_t wr = (uint8_t)(255.0 * (1.0 - nx) + 155.0 * nx);
+        uint8_t wg = (uint8_t)(159.0 * (1.0 - nx) + 107.0 * nx);
+        uint8_t wb = (uint8_t)(67.0 * (1.0 - nx) + 255.0 * nx);
+        int y2_top = (int)(y2c - th2 * 0.5);
+        int y2_bot = (int)(y2c + th2 * 0.5);
+        if (y2_top < 360) y2_top = 360;
+        if (y2_bot >= LH - 104) y2_bot = LH - 105;
+        for (int y = y2_top; y <= y2_bot; y++) {
+            double u = (double)(y - (y2c - th2 * 0.5)) / th2;
+            double a_f = (1.0 - fabs(u - 0.14) * 1.22) * 52.0;
+            if (u < 0.026) a_f = 180.0;
+            else if (u < 0.056) a_f = 92.0;
+            int alpha = (int)(a_f * intensity);
+            if (alpha > 220) alpha = 220;
+            if (alpha > 0) {
+                dst[(size_t)y * LW + x] = blend_px(dst[(size_t)y * LW + x], wr, wg, wb, alpha);
+            }
+        }
+    }
+}
+
+static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float peak) {
+    /* Modulo 1: Texto gravado ULTRAOS + carimbo a0.2 */
+    draw_utf8_centered(dst, &UF_XL, 46, 36, 326, 56, "ULTRAOS", RGB(22, 26, 33));
+    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "a0.2 · GKD ULTRA", RGB(42, 48, 56));
+
+    /* Modulo 2: Barra espectral LED de 8 segmentos */
+    const uint32_t spec[8] = {
+        RGB(126, 249, 255), RGB(56, 189, 248), RGB(52, 211, 153), RGB(163, 230, 53),
+        RGB(250, 204, 21),  RGB(251, 146, 60), RGB(244, 114, 182), RGB(167, 139, 250)
+    };
+    for (int i = 0; i < 8; i++) {
+        int sx = 457 + i * 29;
+        float wave = 0.5f + 0.5f * sinf((float)t * 3.8f + (float)i * 0.72f);
+        int bright = (int)(168.0f + wave * 32.0f + peak * 55.0f);
+        if (bright > 255) bright = 255;
+        fill_round_rect_alpha(dst, sx, 46, 24, 54, 4, spec[i], bright);
+        fill_rect_alpha(dst, sx + 2, 48, 20, 8, RGB(255, 255, 255), 55);
+    }
+
+    /* Modulo 3: OLED termico (thermal_zone0) */
+    char tbuf[32];
+    snprintf(tbuf, sizeof(tbuf), "%.1f°C", (double)st->temp_mc / 1000.0);
+    draw_utf8_centered(dst, &UF_XL, 766, 34, 264, 58, tbuf, RGB(110, 247, 178));
+    for (int i = 0; i < 9; i++) {
+        int h = (i % 3 == 0) ? 14 : 9;
+        fill_rect(dst, 782 + i * 9, 108 - h, 4, h, RGB(58, 126, 102));
+        fill_rect(dst, 938 + i * 9, 108 - h, 4, h, RGB(58, 126, 102));
+    }
+
+    /* Modulo 4: Wi-Fi (aguardando a0.3), Bateria, Volume e Relogio */
+    for (int i = 0; i < 4; i++) {
+        int bh = 12 + i * 8;
+        fill_rect(dst, 1122 + i * 12, 90 - bh, 7, bh, RGB(68, 78, 92));
+    }
+    draw_round_border(dst, 1188, 56, 58, 32, 5, 2, RGB(110, 247, 178), 255);
+    fill_rect(dst, 1246, 65, 6, 14, RGB(110, 247, 178));
+    int bars = (st->bat_pct + 12) / 25;
+    if (bars < 0) bars = 0;
+    if (bars > 4) bars = 4;
+    for (int i = 0; i < 4; i++) {
+        fill_rect(dst, 1194 + i * 12, 62, 9, 20,
+                  (i < bars) ? RGB(110, 247, 178) : RGB(32, 46, 42));
+    }
+    char bbuf[24];
+    snprintf(bbuf, sizeof(bbuf), "%d%%", st->bat_pct);
+    draw_utf8(dst, &UF_MD, 1268, 58, bbuf, RGB(110, 247, 178));
+    if (strcmp(st->bat_status, "Charging") == 0) {
+        draw_utf8(dst, &UF_SM, 1268, 86, "CHG", RGB(255, 159, 67));
+    }
+
+    char vbuf[24];
+    snprintf(vbuf, sizeof(vbuf), "V%d", st->cfg.volume_pct);
+    draw_utf8(dst, &UF_SM, 1368, 62, vbuf, (st->cfg.volume_pct > 0) ? RGB(74, 222, 222) : RGB(244, 114, 182));
+
+    draw_utf8(dst, &UF_MD, 1460, 58, st->clock_str, RGB(224, 232, 242));
+}
+
+static void draw_xmb_bar(uint32_t *dst, const app_t *st) {
+    /* 5 categorias limpas centradas horizontalmente */
+    const int xs[CAT_COUNT] = { 280, 540, 800, 1060, 1320 };
+    const int cy = 276;
+
+    /* Desenha o dial metalico escovado com halo ciano-ambar sob a categoria ativa */
+    float ax = 280.0f + st->cat_anim * 260.0f;
+    blit_rgba(dst, (int)ax - DIAL_SZ / 2, cy - DIAL_SZ / 2, g_dial_halo, DIAL_SZ, DIAL_SZ, 0, 0);
+
+    for (int i = 0; i < CAT_COUNT; i++) {
+        int active = (i == st->cat);
+        blit_rgba(dst, xs[i] - ICON_SZ / 2, cy - ICON_SZ / 2,
+                  g_cat_icons[i], ICON_SZ, ICON_SZ,
+                  active, RGB(230, 248, 255));
+        uint32_t lcol = active ? RGB(244, 248, 252) : RGB(154, 166, 182);
+        draw_utf8_centered(dst, &UF_MD, xs[i] - 120, 368, 240, 34, CAT_LABELS[i], lcol);
+    }
+
+    /* Micro linha separadora discreta */
+    fill_rect_alpha(dst, 60, 422, LW - 120, 2, RGB(70, 82, 98), 110);
+}
+
+static void draw_led_meter(uint32_t *dst, int x, int y, int w, int segs, int filled) {
+    int gap = 5;
+    int sw = (w - gap * (segs - 1)) / segs;
+    for (int i = 0; i < segs; i++) {
+        float t = (float)i / (float)(segs - 1);
+        uint8_t r, g, b;
+        if (t < 0.5f) {
+            float k = t * 2.0f;
+            r = (uint8_t)(74 * (1 - k) + 110 * k);
+            g = (uint8_t)(222 * (1 - k) + 247 * k);
+            b = (uint8_t)(222 * (1 - k) + 140 * k);
+        } else {
+            float k = (t - 0.5f) * 2.0f;
+            r = (uint8_t)(110 * (1 - k) + 255 * k);
+            g = (uint8_t)(247 * (1 - k) + 159 * k);
+            b = (uint8_t)(140 * (1 - k) + 67 * k);
+        }
+        uint32_t col = (i < filled) ? RGB(r, g, b) : RGB(30, 36, 44);
+        fill_round_rect_alpha(dst, x + i * (sw + gap), y, sw, 26, 3, col, 255);
+    }
+}
+
+static void draw_list_row(uint32_t *dst, int x, int y, int w, int h, const char *label, const char *badge, int focused, uint32_t accent) {
+    if (focused) {
+        draw_bevel_panel(dst, x, y, w, h, 14, RGB(26, 31, 39), 232);
+        /* Filete lateral esquerdo luminoso ciano -> ambar */
+        for (int j = 0; j < h - 24; j++) {
+            float t = (float)j / (float)(h - 25);
+            uint8_t r = (uint8_t)(74 * (1 - t) + 255 * t);
+            uint8_t g = (uint8_t)(222 * (1 - t) + 159 * t);
+            uint8_t b = (uint8_t)(222 * (1 - t) + 67 * t);
+            fill_rect(dst, x + 5, y + 12 + j, 7, 1, RGB(r, g, b));
+        }
+        int max_lw = badge ? (w - 196) : (w - 64);
+        draw_utf8_ellipsis(dst, &UF_LG, x + 34, y + (h - UF_LG.line_height) / 2, max_lw, label, RGB(114, 240, 240));
+        if (badge && *badge) {
+            draw_bevel_panel(dst, x + w - 146, y + 18, 126, h - 36, 10, RGB(14, 18, 24), 245);
+            draw_utf8_centered(dst, &UF_SM, x + w - 146, y + 18, 126, h - 36, badge, accent);
+        }
+    } else {
+        int max_lw = badge ? (w - 180) : (w - 64);
+        draw_utf8_ellipsis(dst, &UF_LG, x + 34, y + (h - UF_LG.line_height) / 2, max_lw, label, RGB(224, 232, 242));
+        if (badge && *badge) {
+            draw_utf8_centered(dst, &UF_SM, x + w - 140, y + 18, 120, h - 36, badge, RGB(150, 162, 178));
+        }
+    }
+}
+
+static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h, const char *big_badge, const char *sub_line, uint32_t accent, double t) {
+    /* Moldura chanfrada com parafusos nos cantos (igual ao mockup) */
+    draw_bevel_panel(dst, x, y, w, h, 14, RGB(12, 16, 22), 255);
+    fill_round_rect_alpha(dst, x + 16, y + 16, w - 32, h - 32, 10, RGB(18, 24, 33), 255);
+
+    /* Gradiente sutil radial + mini onda decorativa dentro do cartao */
+    for (int py = y + 20; py < y + h - 20; py++) {
+        float ty = (float)(py - (y + 20)) / (float)(h - 40);
+        int r = (int)(22.0f - ty * 8.0f);
+        int g = (int)(30.0f - ty * 12.0f);
+        int b = (int)(42.0f - ty * 16.0f);
+        fill_rect(dst, x + 20, py, w - 40, 1, RGB(r, g, b));
+    }
+    for (int i = 0; i < w - 44; i++) {
+        double nx = (double)i / (double)(w - 44);
+        int wy = y + h / 2 + 80 + (int)(sin(nx * 2.0 * M_PI * 1.4 + t * 0.9) * 18.0);
+        fill_rect_alpha(dst, x + 22 + i, wy, 1, 3, accent, 175);
+        int wy2 = y + h / 2 + 94 + (int)(sin(nx * 2.0 * M_PI * 1.1 - t * 0.7 + 1.5) * 15.0);
+        fill_rect_alpha(dst, x + 22 + i, wy2, 1, 2, RGB(255, 159, 67), 135);
+    }
+
+    /* Parafusos de canto */
+    const int cx[4] = { x + 34, x + w - 34, x + 34, x + w - 34 };
+    const int cy[4] = { y + 34, y + 34, y + h - 34, y + h - 34 };
+    for (int i = 0; i < 4; i++) {
+        draw_circle_aa(dst, cx[i], cy[i], 7.0f, RGB(52, 60, 72), 255);
+        draw_circle_aa(dst, cx[i] - 1, cy[i] - 1, 3.0f, RGB(120, 132, 148), 190);
+    }
+
+    draw_circle_aa(dst, x + w / 2, y + h / 2 - 46, 86.0f, accent, 42);
+    draw_circle_aa(dst, x + w / 2, y + h / 2 - 46, 68.0f, RGB(14, 18, 26), 228);
+    draw_utf8_centered(dst, &UF_XL, x + 40, y + h / 2 - 80, w - 80, 68, big_badge, accent);
+    draw_utf8_centered(dst, &UF_SM, x + 40, y + h - 88, w - 80, 34, sub_line, RGB(196, 208, 222));
+}
+
+static void draw_key_hint(uint32_t *dst, int *px, int y, const char *key, const char *desc) {
+    int kw = measure_utf8(&UF_SM, key) + 22;
+    draw_bevel_panel(dst, *px, y, kw, 38, 8, RGB(34, 40, 50), 255);
+    draw_utf8_centered(dst, &UF_SM, *px, y, kw, 38, key, RGB(238, 244, 250));
+    *px += kw + 12;
+    draw_utf8(dst, &UF_SM, *px, y + 8, desc, RGB(174, 186, 202));
+    *px += measure_utf8(&UF_SM, desc) + 34;
+}
+
+static const char *sfx_mode_label(int m) {
+    return (m == 0) ? "Mudo" : ((m == 1) ? "Baixo" : "Ligado");
+}
+
+static const char *wave_mode_label(int m) {
+    if (m == 0) return "Off";
+    if (m == 1) return "Suave";
+    if (m == 3) return "Intenso";
+    return "Médio";
+}
+
+static const char *perf_mode_label(int m) {
+    if (m == 1) return "Economia";
+    if (m == 2) return "Turbo";
+    return "Equil.";
+}
+
+#define SYS_COUNT 10
+static const char *SYS_LABELS[SYS_COUNT] = {
+    "Brilho da Tela",
+    "Volume DAC (ES9018K2M)",
+    "SFX da Interface (PS5)",
+    "Ondas PSP no Fundo",
+    "Perfil de Desempenho",
+    "Testar Áudio DAC (PS5 SFX)",
+    "Diagnóstico & Controles",
+    "Suspender (Deep Sleep)",
+    "Reiniciar Sistema",
+    "Desligar Aparelho"
+};
+
+static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
+    const int lx = 56, ly = 456, lw = 812, rh = 98, gap = 16;
+    const int visible = 7;
+
+    const int rx = 910, ry = 456, rw = 636, rh_panel = 814;
+    draw_bevel_panel(dst, rx, ry, rw, rh_panel, 20, RGB(18, 22, 28), 234);
+
+    if (st->view == VIEW_ROMS) {
+        const platform_t *p = &g_platforms[st->cat == CAT_JOGOS ? st->sel[CAT_JOGOS] : 0];
+        if (st->rom_count == 0) {
+            draw_list_row(dst, lx, ly, lw, rh, "Pasta vazia no microSD", "0", 1, p->accent);
+            char hint[128];
+            snprintf(hint, sizeof(hint), "Copie arquivos em /roms/%s/", p->dir);
+            draw_utf8(dst, &UF_MD, lx + 34, ly + 140, hint, RGB(164, 178, 194));
+        } else {
+            for (int vi = 0; vi < visible; vi++) {
+                int idx = st->rom_scroll + vi;
+                if (idx >= st->rom_count) break;
+                int fav = is_favorite(st, p->dir, st->rom_files[idx].name);
+                draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                              st->rom_files[idx].name, fav ? "★ FAV" : p->badge,
+                              (idx == st->rom_sel), fav ? RGB(250, 204, 21) : p->accent);
+            }
+        }
+        draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, p->name, RGB(240, 246, 252));
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%d arquivo(s) · /roms/%s/", st->rom_count, p->dir);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent, t);
+        draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
+        char oled[96];
+        snprintf(oled, sizeof(oled), "%s · %s", p->core_hint, p->meta);
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "RetroAchievements: Aguardando Wi-Fi (a0.3)", RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, 0);
+        return;
+    }
+
+    if (st->cat == CAT_JOGOS) {
+        int cur_sel = st->sel[CAT_JOGOS];
+        int scr = st->scroll[CAT_JOGOS];
+        for (int vi = 0; vi < visible; vi++) {
+            int idx = scr + vi;
+            if (idx >= PLATFORM_COUNT) break;
+            char bbuf[16];
+            if (g_platforms[idx].count > 0) snprintf(bbuf, sizeof(bbuf), "%s · %d", g_platforms[idx].badge, g_platforms[idx].count);
+            else snprintf(bbuf, sizeof(bbuf), "%s", g_platforms[idx].badge);
+            draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                          g_platforms[idx].name, bbuf,
+                          (idx == cur_sel), g_platforms[idx].accent);
+        }
+        const platform_t *p = &g_platforms[cur_sel];
+        draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, p->name, RGB(240, 246, 252));
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%d jogo(s) encontrados · /roms/%s/", p->count, p->dir);
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent, t);
+        draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
+        char oled[96];
+        snprintf(oled, sizeof(oled), "%s · %s", p->badge, p->meta);
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668,
+                  p->is_pico8 ? "PICO-8 integrado em Jogos · .p8 / .p8.png" : "RetroAchievements: 0/0 (Wi-Fi em a0.3)",
+                  RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, p->count > 0 ? 12 : 4);
+    } else if (st->cat == CAT_PORTS) {
+        int cur_sel = st->sel[CAT_PORTS];
+        int scr = st->scroll[CAT_PORTS];
+        for (int vi = 0; vi < visible; vi++) {
+            int idx = scr + vi;
+            if (idx >= st->port_count) break;
+            draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                          st->port_files[idx].name, idx == 0 ? "INFO" : "PORT",
+                          (idx == cur_sel), RGB(74, 222, 222));
+        }
+        draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "Ports & PortMaster", RGB(240, 246, 252));
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222), t);
+        draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM a0.3", RGB(110, 247, 178));
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Itens detectados no cartão:", RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->port_count > 1) ? 14 : 6);
+    } else if (st->cat == CAT_MUSICA) {
+        int cur_sel = st->sel[CAT_MUSICA];
+        int scr = st->scroll[CAT_MUSICA];
+        for (int vi = 0; vi < visible; vi++) {
+            int idx = scr + vi;
+            if (idx >= st->music_count) break;
+            draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                          st->music_files[idx].name, idx == 0 ? "DAC" : "HI-FI",
+                          (idx == cur_sel), RGB(255, 159, 67));
+        }
+        draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "DAC Hi-Fi ESS ES9018K2M", RGB(240, 246, 252));
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "ES9018", st->audio_info, RGB(255, 159, 67), t);
+        draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "ALSA DIRETO · 48 KHZ · BIT-PERFECT", RGB(110, 247, 178));
+        char vline[64];
+        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em a0.3", st->cfg.volume_pct);
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, vline, RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->cfg.volume_pct * 24 + 50) / 100);
+    } else if (st->cat == CAT_CONQUISTAS) {
+        int cur_sel = st->sel[CAT_CONQUISTAS];
+        draw_list_row(dst, lx, ly, lw, rh,
+                      "Modo RetroAchievements",
+                      st->cfg.ra_mode ? "Hardcore" : "Softcore",
+                      cur_sel == 0, RGB(250, 204, 21));
+        draw_list_row(dst, lx, ly + (rh + gap), lw, rh,
+                      "Conta & Sincronização",
+                      "Em a0.3",
+                      cur_sel == 1, RGB(155, 107, 255));
+        draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "RetroAchievements", RGB(240, 246, 252));
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430,
+                          st->cfg.ra_mode ? "HARD" : "SOFT",
+                          "Wi-Fi + login chegam na fase a0.3",
+                          RGB(250, 204, 21), t);
+        draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76,
+                           st->cfg.ra_mode ? "MODO: HARDCORE (SALVO NO SD)" : "MODO: SOFTCORE (SALVO NO SD)",
+                           RGB(110, 247, 178));
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Progresso Global: aguardando rede", RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, st->cfg.ra_mode ? 18 : 10);
+    } else {
+        /* CAT_SISTEMA */
+        int cur_sel = st->sel[CAT_SISTEMA];
+        int scr = st->scroll[CAT_SISTEMA];
+        for (int vi = 0; vi < visible; vi++) {
+            int idx = scr + vi;
+            if (idx >= SYS_COUNT) break;
+            char val[24] = "";
+            switch (idx) {
+            case 0: snprintf(val, sizeof(val), "%d%%", st->cfg.brightness_pct); break;
+            case 1: snprintf(val, sizeof(val), "%d%%", st->cfg.volume_pct); break;
+            case 2: copy_str(val, sizeof(val), sfx_mode_label(st->cfg.sfx_mode)); break;
+            case 3: copy_str(val, sizeof(val), wave_mode_label(st->cfg.wave_mode)); break;
+            case 4: copy_str(val, sizeof(val), perf_mode_label(st->cfg.perf_mode)); break;
+            case 5: copy_str(val, sizeof(val), "TOCAR"); break;
+            case 6: copy_str(val, sizeof(val), "ABRIR"); break;
+            case 7: copy_str(val, sizeof(val), "MEM"); break;
+            case 8: copy_str(val, sizeof(val), "REBOOT"); break;
+            case 9: copy_str(val, sizeof(val), "OFF"); break;
+            default: break;
+            }
+            uint32_t acc = (idx == 9) ? RGB(244, 114, 182)
+                         : ((idx == 8 || idx == 7) ? RGB(255, 159, 67) : RGB(74, 222, 222));
+            draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                          SYS_LABELS[idx], val, (idx == cur_sel), acc);
+        }
+
+        const char *big = "SYS";
+        char sub[96];
+        char oled[96];
+        int meter = 12;
+        uint32_t acc = RGB(74, 222, 222);
+
+        switch (cur_sel) {
+        case 0:
+            big = "LUZ";
+            snprintf(sub, sizeof(sub), "Brilho PWM: %d / %d", st->cur_backlight, st->max_backlight);
+            snprintf(oled, sizeof(oled), "BACKLIGHT · %d%% · ←/→ AJUSTA", st->cfg.brightness_pct);
+            meter = (st->cfg.brightness_pct * 24 + 50) / 100;
+            break;
+        case 1:
+            big = "DAC";
+            copy_str(sub, sizeof(sub), st->audio_info);
+            snprintf(oled, sizeof(oled), "ES9018K2M · VOLUME %d%%", st->cfg.volume_pct);
+            meter = (st->cfg.volume_pct * 24 + 50) / 100;
+            acc = RGB(255, 159, 67);
+            break;
+        case 2:
+            big = "SFX";
+            copy_str(sub, sizeof(sub), "Assinatura espacial estilo PS5");
+            snprintf(oled, sizeof(oled), "SFX: %s · ←/→ OU [A]", sfx_mode_label(st->cfg.sfx_mode));
+            meter = st->cfg.sfx_mode * 12;
+            acc = RGB(155, 107, 255);
+            break;
+        case 3:
+            big = "PSP";
+            copy_str(sub, sizeof(sub), "2 ondas assíncronas em cores");
+            snprintf(oled, sizeof(oled), "ONDAS: %s · ←/→ OU [A]", wave_mode_label(st->cfg.wave_mode));
+            meter = st->cfg.wave_mode * 8;
+            break;
+        case 4:
+            big = "CPU";
+            copy_str(sub, sizeof(sub), "policy0 (A53) + policy4 (A72)");
+            snprintf(oled, sizeof(oled), "PERFIL: %s", perf_mode_label(st->cfg.perf_mode));
+            meter = (st->cfg.perf_mode == 1) ? 8 : ((st->cfg.perf_mode == 2) ? 24 : 16);
+            acc = RGB(255, 159, 67);
+            break;
+        case 5:
+            big = "PS5";
+            copy_str(sub, sizeof(sub), "Sequência de 4 SFX no DAC");
+            copy_str(oled, sizeof(oled), "PRESSIONE [A] PARA TESTAR");
+            meter = 20;
+            acc = RGB(155, 107, 255);
+            break;
+        case 6:
+            big = "DIAG";
+            copy_str(sub, sizeof(sub), "eMMC RO · /stock · Botões + TMR");
+            snprintf(oled, sizeof(oled), "EMMC ESCRITAS: %s SETORES", st->emmc_wr);
+            meter = (strcmp(st->emmc_wr, "0") == 0) ? 24 : 12;
+            break;
+        case 7:
+            big = "SLEEP";
+            copy_str(sub, sizeof(sub), "Suspensão profunda + restore DAC");
+            copy_str(oled, sizeof(oled), "TOQUE CURTO EM POWER OU [A]");
+            meter = 14;
+            acc = RGB(255, 159, 67);
+            break;
+        case 8:
+            big = "BOOT";
+            copy_str(sub, sizeof(sub), "Sync FAT32 + reinício limpo");
+            copy_str(oled, sizeof(oled), "ATALHO: SEGURAR SEL+STA (1S)");
+            meter = 16;
+            acc = RGB(255, 159, 67);
+            break;
+        default:
+            big = "OFF";
+            copy_str(sub, sizeof(sub), "Sync FAT32 + desligamento seguro");
+            copy_str(oled, sizeof(oled), "ATALHO: SEGURAR POWER (2S)");
+            meter = 8;
+            acc = RGB(244, 114, 182);
+            break;
+        }
+        draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, SYS_LABELS[cur_sel], RGB(240, 246, 252));
+        draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, big, sub, acc, t);
+        draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
+        char emmc_ln[96];
+        snprintf(emmc_ln, sizeof(emmc_ln), "eMMC: %s setores · /stock: %s", st->emmc_wr, st->stock_status);
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, emmc_ln, RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, meter);
+    }
+}
+
+static void draw_btn_chip(uint32_t *dst, int x, int y, int w, int h, const char *label, int active) {
+    if (active) {
+        fill_round_rect_alpha(dst, x, y, w, h, 10, RGB(74, 222, 222), 255);
+        draw_round_border(dst, x, y, w, h, 10, 3, RGB(255, 159, 67), 255);
+        draw_utf8_centered(dst, &UF_SM, x, y, w, h, label, RGB(12, 16, 22));
+    } else {
+        draw_bevel_panel(dst, x, y, w, h, 10, RGB(22, 26, 34), 245);
+        draw_utf8_centered(dst, &UF_SM, x, y, w, h, label, RGB(206, 216, 228));
+    }
+}
+
+static void draw_kv_card(uint32_t *dst, int x, int y, int w, const char *k, const char *v, uint32_t vcol) {
+    fill_round_rect_alpha(dst, x, y, w, 92, 12, RGB(10, 14, 18), 215);
+    fill_rect(dst, x + 6, y + 16, 5, 60, RGB(74, 222, 222));
+    draw_utf8(dst, &UF_SM, x + 28, y + 14, k, RGB(148, 162, 180));
+    draw_utf8_ellipsis(dst, &UF_MD, x + 28, y + 46, w - 44, v, vcol);
+}
+
+static void draw_diag_view(uint32_t *dst, const app_t *st) {
+    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS a0.2", RGB(236, 244, 252));
+    fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
+    fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
+
+    draw_bevel_panel(dst, 48, 264, 736, 1020, 18, RGB(18, 22, 28), 232);
+    char emmc_l[64], bl_l[48];
+    snprintf(emmc_l, sizeof(emmc_l), "%s SETORES (p2 desmontada)", st->emmc_wr);
+    snprintf(bl_l, sizeof(bl_l), "%d%% (%d / %d)", st->cfg.brightness_pct, st->cur_backlight, st->max_backlight);
+
+    draw_kv_card(dst, 76, 294, 680, "MODO DE BOOT", "100% microSD (eMMC preservado)", RGB(110, 247, 178));
+    draw_kv_card(dst, 76, 404, 680, "ESCRITAS NO eMMC (mmcblk0/stat)", emmc_l,
+                 (strcmp(st->emmc_wr, "0") == 0) ? RGB(110, 247, 178) : RGB(255, 159, 67));
+    draw_kv_card(dst, 76, 514, 680, "SISTEMA STOCK (/stock)", st->stock_status, RGB(74, 222, 222));
+    draw_kv_card(dst, 76, 624, 680, "PARTIÇÃO DE DADOS (/data)", st->data_fs, RGB(155, 107, 255));
+    draw_kv_card(dst, 76, 734, 680, "ÁUDIO DAC / MIXER ALSA", st->audio_info, RGB(255, 159, 67));
+    draw_kv_card(dst, 76, 844, 680, "DISPLAY LÓGICO & BACKLIGHT", bl_l, RGB(236, 244, 252));
+    char th_l[64];
+    snprintf(th_l, sizeof(th_l), "%.1f°C · 60.01 Hz · 1600×1440 (270°)", (double)st->temp_mc / 1000.0);
+    draw_kv_card(dst, 76, 954, 680, "TÉRMICA SOC (thermal_zone0)", th_l, RGB(110, 247, 178));
+    draw_utf8(dst, &UF_SM, 84, 1094, "Log ALSA: /run/ultraos-audio.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1130, "Log boot: /run/ultraos-boot.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1184, "Tire o microSD p/ voltar ao ROCKNIX stock.", RGB(110, 247, 178));
+
+    draw_bevel_panel(dst, 816, 264, 736, 1020, 18, RGB(18, 22, 28), 232);
+    draw_utf8(dst, &UF_MD, 850, 294, "TESTADOR EVDEV + ANALÓGICO TMR", RGB(255, 159, 67));
+
+    draw_btn_chip(dst, 856, 360, 112, 58, BTN_LABELS[B_L2], st->buttons[B_L2]);
+    draw_btn_chip(dst, 984, 360, 112, 58, BTN_LABELS[B_L1], st->buttons[B_L1]);
+    draw_btn_chip(dst, 1272, 360, 112, 58, BTN_LABELS[B_R1], st->buttons[B_R1]);
+    draw_btn_chip(dst, 1400, 360, 112, 58, BTN_LABELS[B_R2], st->buttons[B_R2]);
+
+    draw_btn_chip(dst, 944, 466, 92, 74, BTN_LABELS[B_UP], st->buttons[B_UP]);
+    draw_btn_chip(dst, 848, 548, 92, 74, BTN_LABELS[B_LT], st->buttons[B_LT]);
+    draw_btn_chip(dst, 1040, 548, 92, 74, BTN_LABELS[B_RT], st->buttons[B_RT]);
+    draw_btn_chip(dst, 944, 630, 92, 74, BTN_LABELS[B_DN], st->buttons[B_DN]);
+
+    draw_btn_chip(dst, 1344, 466, 92, 74, BTN_LABELS[B_X], st->buttons[B_X]);
+    draw_btn_chip(dst, 1248, 548, 92, 74, BTN_LABELS[B_Y], st->buttons[B_Y]);
+    draw_btn_chip(dst, 1440, 548, 92, 74, BTN_LABELS[B_A], st->buttons[B_A]);
+    draw_btn_chip(dst, 1344, 630, 92, 74, BTN_LABELS[B_B], st->buttons[B_B]);
+
+    draw_btn_chip(dst, 856, 754, 140, 62, BTN_LABELS[B_SEL], st->buttons[B_SEL]);
+    draw_btn_chip(dst, 1016, 754, 140, 62, BTN_LABELS[B_STA], st->buttons[B_STA]);
+    draw_btn_chip(dst, 1212, 754, 140, 62, BTN_LABELS[B_HOME], st->buttons[B_HOME]);
+    draw_btn_chip(dst, 1372, 754, 140, 62, BTN_LABELS[B_MENU], st->buttons[B_MENU]);
+
+    draw_btn_chip(dst, 856, 838, 140, 58, BTN_LABELS[B_VOLM], st->buttons[B_VOLM]);
+    draw_btn_chip(dst, 1016, 838, 140, 58, BTN_LABELS[B_VOLP], st->buttons[B_VOLP]);
+    draw_btn_chip(dst, 1212, 838, 140, 58, BTN_LABELS[B_L3], st->buttons[B_L3]);
+    draw_btn_chip(dst, 1372, 838, 140, 58, BTN_LABELS[B_PWR], st->buttons[B_PWR]);
+
+    int sx = 860, sy = 946, sw = 248, sh = 248;
+    draw_bevel_panel(dst, sx, sy, sw, sh, 14, RGB(8, 12, 16), 255);
+    fill_rect(dst, sx + sw / 2, sy + 14, 1, sh - 28, RGB(44, 64, 72));
+    fill_rect(dst, sx + 14, sy + sh / 2, sw - 28, 1, RGB(44, 64, 72));
+    int cx_val = st->stick_x;
+    int cy_val = st->stick_y;
+    if (cx_val < -900) cx_val = -900;
+    if (cx_val > 900) cx_val = 900;
+    if (cy_val < -900) cy_val = -900;
+    if (cy_val > 900) cy_val = 900;
+    int px = sx + sw / 2 + (cx_val * (sw / 2 - 24)) / 900;
+    int py = sy + sh / 2 + (cy_val * (sh / 2 - 24)) / 900;
+    draw_circle_aa(dst, px, py, 16.0f, RGB(255, 159, 67), 255);
+    draw_circle_aa(dst, px, py, 8.0f, RGB(74, 222, 222), 255);
+
+    char abuf[48];
+    snprintf(abuf, sizeof(abuf), "ABS_X: %+4d", st->stick_x);
+    draw_utf8(dst, &UF_MD, 1142, 996, abuf, RGB(224, 232, 244));
+    snprintf(abuf, sizeof(abuf), "ABS_Y: %+4d", st->stick_y);
+    draw_utf8(dst, &UF_MD, 1142, 1044, abuf, RGB(224, 232, 244));
+    draw_utf8(dst, &UF_SM, 1142, 1110, "TMR HALL-EFFECT", RGB(110, 247, 178));
+    draw_utf8(dst, &UF_SM, 1142, 1142, "FAIXA: -900 .. +899", RGB(148, 162, 180));
+}
+
+static void draw_quick_menu(uint32_t *dst, const app_t *st) {
+    fill_rect_alpha(dst, 0, 150, LW, LH - 254, RGB(4, 6, 10), 175);
+    int w = 740, h = 680;
+    int x = (LW - w) / 2, y = (LH - h) / 2 + 12;
+    draw_bevel_panel(dst, x, y, w, h, 22, RGB(20, 25, 32), 252);
+    draw_utf8_centered(dst, &UF_LG, x, y + 26, w, 46, "MENU RÁPIDO", RGB(114, 240, 240));
+    fill_rect(dst, x + 36, y + 86, w - 72, 2, RGB(58, 68, 82));
+
+    const char *labels[7] = {
+        "Brilho da Tela", "Volume DAC", "SFX da Interface", "Ondas PSP",
+        "Suspender (Deep Sleep)", "Reiniciar", "Desligar"
+    };
+    for (int i = 0; i < 7; i++) {
+        char v[24] = "";
+        if (i == 0) snprintf(v, sizeof(v), "%d%%", st->cfg.brightness_pct);
+        else if (i == 1) snprintf(v, sizeof(v), "%d%%", st->cfg.volume_pct);
+        else if (i == 2) copy_str(v, sizeof(v), sfx_mode_label(st->cfg.sfx_mode));
+        else if (i == 3) copy_str(v, sizeof(v), wave_mode_label(st->cfg.wave_mode));
+        else if (i == 4) copy_str(v, sizeof(v), "MEM");
+        else if (i == 5) copy_str(v, sizeof(v), "REBOOT");
+        else copy_str(v, sizeof(v), "OFF");
+        uint32_t acc = (i == 6) ? RGB(244, 114, 182) : ((i >= 4) ? RGB(255, 159, 67) : RGB(74, 222, 222));
+        draw_list_row(dst, x + 36, y + 108 + i * 76, w - 72, 66, labels[i], v, (i == st->quick_sel), acc);
+    }
+}
+
+static void render_frame(const app_t *st, double t, float peak) {
+    memcpy(g_canvas, g_bg, sizeof(g_bg));
+    draw_psp_waves(g_canvas, t, st->cfg.wave_mode, st->wave_boost);
+    draw_header_dynamic(g_canvas, st, t, peak);
+
+    if (st->view == VIEW_DIAG) {
+        draw_diag_view(g_canvas, st);
+    } else {
+        draw_xmb_bar(g_canvas, st);
+        draw_xmb_content(g_canvas, st, t);
+        if (st->view == VIEW_QUICK) {
+            draw_quick_menu(g_canvas, st);
+        }
+    }
+
+    /* Toast flutuante ou barra de hold (reboot/poweroff) */
+    if (st->hold_sel_sta > 0.05) {
+        draw_bevel_panel(g_canvas, 460, 166, 680, 52, 14, RGB(18, 22, 28), 250);
+        int pw = (int)((st->hold_sel_sta / 1.0) * 660.0);
+        if (pw > 660) pw = 660;
+        fill_round_rect_alpha(g_canvas, 470, 174, pw, 36, 10, RGB(255, 159, 67), 240);
+        draw_utf8_centered(g_canvas, &UF_SM, 460, 166, 680, 52, "SEGURE SEL+STA PARA REINICIAR", RGB(12, 16, 20));
+    } else if (st->hold_pwr > 0.25) {
+        draw_bevel_panel(g_canvas, 460, 166, 680, 52, 14, RGB(18, 22, 28), 250);
+        int pw = (int)((st->hold_pwr / 2.0) * 660.0);
+        if (pw > 660) pw = 660;
+        fill_round_rect_alpha(g_canvas, 470, 174, pw, 36, 10, RGB(244, 114, 182), 240);
+        draw_utf8_centered(g_canvas, &UF_SM, 460, 166, 680, 52, "SEGURE POWER PARA DESLIGAR", RGB(12, 16, 20));
+    }
+
+    /* Barra inferior de atalhos */
+    fill_rect(g_canvas, 0, LH - 102, LW, 2, RGB(58, 68, 82));
+    fill_rect(g_canvas, 0, LH - 100, LW, 100, RGB(18, 22, 28));
+    int hx = 60, hy = LH - 69;
+    if (st->view == VIEW_DIAG) {
+        draw_key_hint(g_canvas, &hx, hy, "B", "VOLTAR À XMB");
+        draw_key_hint(g_canvas, &hx, hy, "MENU+VOL", "BRILHO");
+        draw_key_hint(g_canvas, &hx, hy, "SEL+STA", "REBOOT");
+        draw_key_hint(g_canvas, &hx, hy, "PWR 2S", "DESLIGAR");
+    } else if (st->view == VIEW_QUICK) {
+        draw_key_hint(g_canvas, &hx, hy, "A", "APLICAR");
+        draw_key_hint(g_canvas, &hx, hy, "←/→", "AJUSTAR");
+        draw_key_hint(g_canvas, &hx, hy, "B / HOME", "FECHAR");
+    } else if (st->view == VIEW_ROMS) {
+        draw_key_hint(g_canvas, &hx, hy, "A", "ABRIR");
+        draw_key_hint(g_canvas, &hx, hy, "B", "VOLTAR");
+        draw_key_hint(g_canvas, &hx, hy, "X", "FAVORITO");
+        draw_key_hint(g_canvas, &hx, hy, "L/R", "CATEGORIA");
+        draw_key_hint(g_canvas, &hx, hy, "HOME", "MENU");
+    } else {
+        draw_key_hint(g_canvas, &hx, hy, "A", "ABRIR");
+        draw_key_hint(g_canvas, &hx, hy, "←/→", (st->cat == CAT_SISTEMA) ? "AJUSTAR" : "CATEGORIA");
+        draw_key_hint(g_canvas, &hx, hy, "L/R", "CATEGORIA");
+        draw_key_hint(g_canvas, &hx, hy, "HOME", "MENU RÁPIDO");
+    }
+}
+
+static void draw_toast_overlay(const app_t *st, double now) {
+    if (!st->toast[0] || now >= st->toast_until) return;
+    int tw = measure_utf8(&UF_MD, st->toast) + 64;
+    if (tw < 300) tw = 300;
+    if (tw > 1200) tw = 1200;
+    int tx = (LW - tw) / 2;
+    draw_bevel_panel(g_canvas, tx, 162, tw, 56, 28, RGB(12, 18, 24), 248);
+    draw_round_border(g_canvas, tx, 162, tw, 56, 28, 2, RGB(74, 222, 222), 210);
+    draw_utf8_centered(g_canvas, &UF_MD, tx, 162, tw, 56, st->toast, RGB(110, 247, 178));
+}
+
+/* ---------------- Framebuffer Linear (270 graus) ---------------- */
+
+static inline uint32_t pack_fb_color(uint32_t p, const struct fb_var_screeninfo *vi) {
+    uint32_t r = (p >> 16) & 0xFFu;
+    uint32_t g = (p >> 8) & 0xFFu;
+    uint32_t b = p & 0xFFu;
+    uint32_t rc = (vi->red.length < 8) ? (r >> (8 - vi->red.length)) : r;
+    uint32_t gc = (vi->green.length < 8) ? (g >> (8 - vi->green.length)) : g;
+    uint32_t bc = (vi->blue.length < 8) ? (b >> (8 - vi->blue.length)) : b;
+    return (rc << vi->red.offset) | (gc << vi->green.offset) | (bc << vi->blue.offset);
+}
+
+static void blit_to_fb(uint8_t *fb, const struct fb_var_screeninfo *vi, const struct fb_fix_screeninfo *fi) {
+    int nat_w = (int)vi->xres;
+    int nat_h = (int)vi->yres;
+    int rotate_270 = (nat_w < nat_h);
+    int bpp = (int)(vi->bits_per_pixel / 8);
+    uint32_t stride = fi->line_length;
+    if (bpp != 4 && bpp != 2) return;
+
+    int max_x = rotate_270 ? nat_h : nat_w;
+    int max_y = rotate_270 ? nat_w : nat_h;
+    if (max_x > LW) max_x = LW;
+    if (max_y > LH) max_y = LH;
+    if (max_x <= 0 || max_y <= 0) return;
+
+    if (!rotate_270) {
+        for (int ly = 0; ly < max_y; ly++) {
+            const uint32_t *src_row = g_canvas + (size_t)ly * LW;
+            uint8_t *dst_row = fb + (size_t)ly * stride;
+            if (bpp == 4) {
+                for (int lx = 0; lx < max_x; lx++) g_fb_row32[lx] = pack_fb_color(src_row[lx], vi);
+                memcpy(dst_row, g_fb_row32, (size_t)max_x * 4u);
+            } else {
+                for (int lx = 0; lx < max_x; lx++) g_fb_row16[lx] = (uint16_t)pack_fb_color(src_row[lx], vi);
+                memcpy(dst_row, g_fb_row16, (size_t)max_x * 2u);
+            }
+        }
+    } else {
+        for (int ny = nat_h - max_x; ny < nat_h; ny++) {
+            int lx = nat_h - 1 - ny;
+            uint8_t *dst_row = fb + (size_t)ny * stride;
+            if (bpp == 4) {
+                for (int nx = 0; nx < max_y; nx++) {
+                    g_fb_row32[nx] = pack_fb_color(g_canvas[(size_t)nx * LW + (size_t)lx], vi);
+                }
+                memcpy(dst_row, g_fb_row32, (size_t)max_y * 4u);
+            } else {
+                for (int nx = 0; nx < max_y; nx++) {
+                    g_fb_row16[nx] = (uint16_t)pack_fb_color(g_canvas[(size_t)nx * LW + (size_t)lx], vi);
+                }
+                memcpy(dst_row, g_fb_row16, (size_t)max_y * 2u);
+            }
+        }
+    }
+}
+
+static int save_ppm(const char *path) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    fprintf(fp, "P6\n%d %d\n255\n", LW, LH);
+    static uint8_t rowbuf[LW * 3];
+    for (int y = 0; y < LH; y++) {
+        uint32_t *row = g_canvas + (size_t)y * LW;
+        for (int x = 0; x < LW; x++) {
+            uint32_t p = row[x];
+            rowbuf[x * 3 + 0] = (uint8_t)((p >> 16) & 0xFFu);
+            rowbuf[x * 3 + 1] = (uint8_t)((p >> 8) & 0xFFu);
+            rowbuf[x * 3 + 2] = (uint8_t)(p & 0xFFu);
+        }
+        if (fwrite(rowbuf, 1, sizeof(rowbuf), fp) != sizeof(rowbuf)) {
+            fclose(fp);
+            return -1;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+/* ---------------- Deep Sleep e Acoes do Sistema ---------------- */
+
+static void drain_events(int *ev_fds, int n) {
+    struct input_event ev;
+    for (int i = 0; i < n; i++) {
+        if (ev_fds[i] < 0) continue;
+        while (read(ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
+    }
+}
+
+static void do_deep_sleep(app_t *st, int *ev_fds) {
+    if (st->offline_mock) return;
+    if (st->cfg_dirty) save_config(st);
+
+    ultraos_audio_suspend();
+    write_int_file("/sys/class/backlight/backlight/brightness", 0);
+    write_int_file("/sys/class/backlight/backlight/bl_power", 4);
+
+    sync();
+    write_text_file("/sys/power/state", "mem\n");
+
+    /* Wake: restaura tela, limpa falso KEY_POWER e reaplica volume do DAC ES9018K2M */
+    write_int_file("/sys/class/backlight/backlight/bl_power", 0);
+    apply_backlight_pct(st, st->cfg.brightness_pct);
+    drain_events(ev_fds, 8);
+    memset(st->buttons, 0, sizeof(st->buttons));
+    memset(st->prev_buttons, 0, sizeof(st->prev_buttons));
+    st->pwr_down_seen = 0;
+    st->hold_pwr = 0.0;
+    st->pwr_cooldown_until = now_sec() + 1.25;
+
+    ultraos_audio_resume();
+    refresh_telemetry(st);
+    ultraos_audio_play(SFX_PULSE);
+    show_toast(st, "Acordou · Volume DAC restaurado", 1.8);
+}
+
+static void handle_ev(app_t *st, const struct input_event *ev, int accept_abs) {
+    if (ev->type == EV_KEY) {
+        int val = (ev->value != 0) ? 1 : 0;
+        switch (ev->code) {
+        case BTN_DPAD_UP:         st->buttons[B_UP] = val; break;
+        case BTN_DPAD_DOWN:       st->buttons[B_DN] = val; break;
+        case BTN_DPAD_LEFT:       st->buttons[B_LT] = val; break;
+        case BTN_DPAD_RIGHT:      st->buttons[B_RT] = val; break;
+        case BTN_EAST:            st->buttons[B_A] = val; break;
+        case BTN_SOUTH:           st->buttons[B_B] = val; break;
+        case BTN_NORTH:           st->buttons[B_X] = val; break;
+        case BTN_WEST:            st->buttons[B_Y] = val; break;
+        case BTN_TL:              st->buttons[B_L1] = val; break;
+        case BTN_TL2:             st->buttons[B_L2] = val; break;
+        case BTN_TR:              st->buttons[B_R1] = val; break;
+        case BTN_TR2:             st->buttons[B_R2] = val; break;
+        case BTN_SELECT:          st->buttons[B_SEL] = val; break;
+        case BTN_START:           st->buttons[B_STA] = val; break;
+        case BTN_TRIGGER_HAPPY1:  st->buttons[B_HOME] = val; break;
+        case BTN_MODE:            st->buttons[B_MENU] = val; break;
+        case BTN_THUMBL:          st->buttons[B_L3] = val; break;
+        case KEY_POWER:           st->buttons[B_PWR] = val; break;
+        case KEY_VOLUMEUP:        st->buttons[B_VOLP] = val; break;
+        case KEY_VOLUMEDOWN:      st->buttons[B_VOLM] = val; break;
+        default: break;
+        }
+    } else if (ev->type == EV_ABS && accept_abs) {
+        if (ev->code == ABS_X) st->stick_x = ev->value;
+        else if (ev->code == ABS_Y) st->stick_y = ev->value;
+    }
+}
+
+static void adjust_vol(app_t *st, int delta) {
+    int nv = st->cfg.volume_pct + delta;
+    if (nv < 0) nv = 0;
+    if (nv > 100) nv = 100;
+    if (nv != st->cfg.volume_pct) {
+        st->cfg.volume_pct = nv;
+        st->cfg_dirty = 1;
+        ultraos_audio_set_volume(nv);
+        ultraos_audio_play(SFX_ITEM_MOVE);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "Volume DAC: %d%%", nv);
+        show_toast(st, msg, 1.4);
+    }
+}
+
+static void adjust_bri(app_t *st, int delta) {
+    int nb = st->cfg.brightness_pct + delta;
+    if (nb < 10) nb = 10;
+    if (nb > 100) nb = 100;
+    if (nb != st->cfg.brightness_pct) {
+        apply_backlight_pct(st, nb);
+        st->cfg_dirty = 1;
+        char msg[48];
+        snprintf(msg, sizeof(msg), "Brilho da Tela: %d%%", nb);
+        show_toast(st, msg, 1.4);
+    }
+}
+
+static void clamp_list(int *sel, int *scr, int count, int visible) {
+    if (count <= 0) { *sel = 0; *scr = 0; return; }
+    if (*sel < 0) *sel = count - 1;
+    if (*sel >= count) *sel = 0;
+    if (*sel < *scr) *scr = *sel;
+    if (*sel >= *scr + visible) *scr = *sel - visible + 1;
+    if (*scr < 0) *scr = 0;
+}
+
+static int current_list_count(const app_t *st) {
+    if (st->cat == CAT_JOGOS) return PLATFORM_COUNT;
+    if (st->cat == CAT_PORTS) return st->port_count;
+    if (st->cat == CAT_MUSICA) return st->music_count;
+    if (st->cat == CAT_CONQUISTAS) return 2;
+    return SYS_COUNT;
+}
+
+static void adjust_sys_item(app_t *st, int idx, int dir) {
+    if (idx == 0) {
+        adjust_bri(st, dir * 10);
+    } else if (idx == 1) {
+        adjust_vol(st, dir * 5);
+    } else if (idx == 2) {
+        st->cfg.sfx_mode = (st->cfg.sfx_mode + dir + 3) % 3;
+        st->cfg_dirty = 1;
+        ultraos_audio_set_sfx_mode(st->cfg.sfx_mode);
+        ultraos_audio_play(SFX_ITEM_MOVE);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "SFX PS5: %s", sfx_mode_label(st->cfg.sfx_mode));
+        show_toast(st, msg, 1.4);
+    } else if (idx == 3) {
+        st->cfg.wave_mode = (st->cfg.wave_mode + dir + 4) % 4;
+        st->cfg_dirty = 1;
+        ultraos_audio_play(SFX_ITEM_MOVE);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "Ondas PSP: %s", wave_mode_label(st->cfg.wave_mode));
+        show_toast(st, msg, 1.4);
+    } else if (idx == 4) {
+        st->cfg.perf_mode = (st->cfg.perf_mode + dir + 3) % 3;
+        st->cfg_dirty = 1;
+        apply_perf_mode(st->cfg.perf_mode, st->offline_mock);
+        ultraos_audio_play(SFX_ITEM_MOVE);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "Perfil CPU: %s", perf_mode_label(st->cfg.perf_mode));
+        show_toast(st, msg, 1.4);
+    }
+}
+
+static void switch_category(app_t *st, int delta) {
+    st->cat = (st->cat + delta + CAT_COUNT) % CAT_COUNT;
+    st->view = VIEW_XMB;
+    st->wave_boost = 1.0f;
+    ultraos_audio_play(SFX_CAT_MOVE);
+}
+
+static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, int *do_poweroff, int *do_sleep) {
+    /* Botao HOME abre/fecha Menu Rapido */
+    int home_edge = st->buttons[B_HOME] && !st->prev_buttons[B_HOME];
+    if (home_edge) {
+        if (st->view == VIEW_QUICK) {
+            st->view = st->prev_view;
+            ultraos_audio_play(SFX_BACK);
+        } else {
+            st->prev_view = st->view;
+            st->view = VIEW_QUICK;
+            st->quick_sel = 0;
+            ultraos_audio_play(SFX_PULSE);
+        }
+        return;
+    }
+
+    /* Volume e Brilho globais */
+    if (st->buttons[B_VOLP] && !st->prev_buttons[B_VOLP]) {
+        if (st->buttons[B_MENU]) adjust_bri(st, 10);
+        else adjust_vol(st, 5);
+    }
+    if (st->buttons[B_VOLM] && !st->prev_buttons[B_VOLM]) {
+        if (st->buttons[B_MENU]) adjust_bri(st, -10);
+        else adjust_vol(st, -5);
+    }
+
+    /* Na tela de Diagnostico, B ou MENU voltam */
+    if (st->view == VIEW_DIAG) {
+        if ((st->buttons[B_B] && !st->prev_buttons[B_B]) ||
+            (st->buttons[B_MENU] && !st->prev_buttons[B_MENU])) {
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        }
+        return;
+    }
+
+    /* Auto-repeat direcional (D-Pad + Analogico TMR) */
+    int raw_dir[4] = {
+        st->buttons[B_UP] || (st->stick_y < -380),
+        st->buttons[B_DN] || (st->stick_y >  380),
+        st->buttons[B_LT] || (st->stick_x < -380),
+        st->buttons[B_RT] || (st->stick_x >  380),
+    };
+    int fired[4] = {0, 0, 0, 0};
+    for (int d = 0; d < 4; d++) {
+        if (raw_dir[d]) {
+            if (st->repeat_at[d] == 0.0) {
+                fired[d] = 1;
+                st->repeat_at[d] = now + 0.30;
+            } else if (now >= st->repeat_at[d]) {
+                fired[d] = 1;
+                st->repeat_at[d] = now + 0.11;
+            }
+        } else {
+            st->repeat_at[d] = 0.0;
+        }
+    }
+
+    int a_edge = st->buttons[B_A] && !st->prev_buttons[B_A];
+    int b_edge = st->buttons[B_B] && !st->prev_buttons[B_B];
+    int x_edge = st->buttons[B_X] && !st->prev_buttons[B_X];
+    int l_edge = st->buttons[B_L1] && !st->prev_buttons[B_L1];
+    int r_edge = st->buttons[B_R1] && !st->prev_buttons[B_R1];
+
+    if (st->view == VIEW_QUICK) {
+        if (b_edge) {
+            st->view = st->prev_view;
+            ultraos_audio_play(SFX_BACK);
+        } else if (fired[0]) {
+            st->quick_sel = (st->quick_sel + 6) % 7;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[1]) {
+            st->quick_sel = (st->quick_sel + 1) % 7;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[2] || fired[3]) {
+            int dir = fired[3] ? 1 : -1;
+            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel, dir);
+        } else if (a_edge) {
+            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel, 1);
+            else if (st->quick_sel == 4) { st->view = st->prev_view; *do_sleep = 1; }
+            else if (st->quick_sel == 5) *do_reboot = 1;
+            else if (st->quick_sel == 6) *do_poweroff = 1;
+        }
+        return;
+    }
+
+    if (l_edge) { switch_category(st, -1); return; }
+    if (r_edge) { switch_category(st, +1); return; }
+
+    if (st->view == VIEW_ROMS) {
+        if (b_edge) {
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        } else if (fired[0] && st->rom_count > 0) {
+            st->rom_sel--;
+            clamp_list(&st->rom_sel, &st->rom_scroll, st->rom_count, 7);
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[1] && st->rom_count > 0) {
+            st->rom_sel++;
+            clamp_list(&st->rom_sel, &st->rom_scroll, st->rom_count, 7);
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (x_edge && st->rom_count > 0) {
+            const platform_t *p = &g_platforms[st->sel[CAT_JOGOS]];
+            int added = toggle_favorite(st, p->dir, st->rom_files[st->rom_sel].name);
+            ultraos_audio_play(SFX_CHIME);
+            show_toast(st, added ? "★ Adicionado aos favoritos" : "Removido dos favoritos", 1.5);
+        } else if (a_edge && st->rom_count > 0) {
+            ultraos_audio_play(SFX_CONFIRM);
+            show_toast(st, "Emulador/core será ativado na fase a0.3", 2.0);
+        }
+        return;
+    }
+
+    /* VIEW_XMB */
+    if (fired[0]) {
+        st->sel[st->cat]--;
+        clamp_list(&st->sel[st->cat], &st->scroll[st->cat], current_list_count(st), 7);
+        ultraos_audio_play(SFX_ITEM_MOVE);
+    } else if (fired[1]) {
+        st->sel[st->cat]++;
+        clamp_list(&st->sel[st->cat], &st->scroll[st->cat], current_list_count(st), 7);
+        ultraos_audio_play(SFX_ITEM_MOVE);
+    } else if (fired[2] || fired[3]) {
+        int dir = fired[3] ? 1 : -1;
+        if (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] <= 4) {
+            adjust_sys_item(st, st->sel[CAT_SISTEMA], dir);
+        } else if (st->cat == CAT_CONQUISTAS && st->sel[CAT_CONQUISTAS] == 0) {
+            st->cfg.ra_mode ^= 1;
+            st->cfg_dirty = 1;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else {
+            switch_category(st, dir);
+        }
+    } else if (a_edge) {
+        if (st->cat == CAT_JOGOS) {
+            ultraos_audio_play(SFX_CONFIRM);
+            open_platform_roms(st, st->sel[CAT_JOGOS]);
+        } else if (st->cat == CAT_PORTS) {
+            ultraos_audio_play(SFX_CONFIRM);
+            show_toast(st, "PortMaster chega na base a0.3", 1.8);
+        } else if (st->cat == CAT_MUSICA) {
+            if (st->sel[CAT_MUSICA] == 0) {
+                ultraos_audio_play_demo();
+                show_toast(st, "Tocando demo PS5 no DAC ES9018K2M", 2.0);
+            } else {
+                ultraos_audio_play(SFX_CONFIRM);
+                show_toast(st, "Player FLAC/DSD bit-perfect na a0.3", 2.0);
+            }
+        } else if (st->cat == CAT_CONQUISTAS) {
+            if (st->sel[CAT_CONQUISTAS] == 0) {
+                st->cfg.ra_mode ^= 1;
+                st->cfg_dirty = 1;
+                ultraos_audio_play(SFX_CONFIRM);
+            } else {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+                show_toast(st, "Wi-Fi + RetroAchievements em a0.3", 1.8);
+            }
+        } else if (st->cat == CAT_SISTEMA) {
+            int s = st->sel[CAT_SISTEMA];
+            if (s <= 4) {
+                adjust_sys_item(st, s, 1);
+            } else if (s == 5) {
+                ultraos_audio_play_demo();
+                show_toast(st, "Demo PS5 SFX enviada ao DAC", 2.0);
+            } else if (s == 6) {
+                ultraos_audio_play(SFX_CONFIRM);
+                st->view = VIEW_DIAG;
+            } else if (s == 7) {
+                *do_sleep = 1;
+            } else if (s == 8) {
+                *do_reboot = 1;
+            } else if (s == 9) {
+                *do_poweroff = 1;
+            }
+        }
+    }
+    (void)ev_fds;
+}
+
+int main(int argc, char **argv) {
+    app_t st;
+    memset(&st, 0, sizeof(st));
+    st.max_backlight = 255;
+    st.cur_backlight = 191;
+    st.cat = CAT_JOGOS;
+    st.sel[CAT_JOGOS] = 1; /* Sega Saturn em foco por padrao */
+
+    build_background();
+    build_dial_halo();
+    build_cat_icons();
+
+    /* Modos offline de preview visual */
+    if (argc >= 3 && (strcmp(argv[1], "--test-render") == 0 ||
+                      strcmp(argv[1], "--test-render-sys") == 0)) {
+        st.offline_mock = 1;
+        load_config(&st);
+        ultraos_audio_init(1);
+        scan_all_media(&st);
+        refresh_telemetry(&st);
+        if (strcmp(argv[1], "--test-render-sys") == 0) {
+            st.cat = CAT_SISTEMA;
+            st.cat_anim = (float)CAT_SISTEMA;
+            st.sel[CAT_SISTEMA] = 1; /* Volume DAC */
+        } else {
+            st.cat = CAT_JOGOS;
+            st.cat_anim = 0.0f;
+            st.sel[CAT_JOGOS] = 1; /* Sega Saturn (mostrando PICO-8 na lista!) */
+        }
+        render_frame(&st, 1.35, 0.45f);
+        int rc = save_ppm(argv[2]);
+        ultraos_audio_shutdown();
+        if (rc != 0) return 1;
+        printf("[OK] preview XMB gerado: %s (%dx%d P6 PPM)\n", argv[2], LW, LH);
+        return 0;
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    load_config(&st);
+    load_favorites(&st);
+    refresh_telemetry(&st);
+    apply_backlight_pct(&st, st.cfg.brightness_pct);
+    apply_perf_mode(st.cfg.perf_mode, 0);
+
+    ultraos_audio_init(0);
+    ultraos_audio_set_sfx_mode(st.cfg.sfx_mode);
+    ultraos_audio_set_volume(st.cfg.volume_pct);
+    ultraos_audio_get_info(st.audio_info, sizeof(st.audio_info));
+    scan_all_media(&st);
+
+    int tty_fd = open("/dev/tty0", O_RDWR);
+    if (tty_fd >= 0) ioctl(tty_fd, KDSETMODE, KD_GRAPHICS);
+
+    int fb_fd = open("/dev/fb0", O_RDWR);
+    if (fb_fd < 0) {
+        if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
+        ultraos_audio_shutdown();
+        return 1;
+    }
+
+    struct fb_var_screeninfo vi;
+    struct fb_fix_screeninfo fi;
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vi) != 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fi) != 0) {
+        close(fb_fd);
+        if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
+        ultraos_audio_shutdown();
+        return 1;
+    }
+
+    size_t fb_size = fi.smem_len;
+    uint8_t *fb = (uint8_t *)mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+    if (fb == MAP_FAILED) {
+        close(fb_fd);
+        if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
+        ultraos_audio_shutdown();
+        return 1;
+    }
+
+    int ev_fds[8];
+    int ev_is_joy[8];
+    for (int i = 0; i < 8; i++) {
+        ev_fds[i] = -1;
+        ev_is_joy[i] = 0;
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        char name[128];
+        memset(name, 0, sizeof(name));
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
+            if (strstr(name, "gsensor") != NULL) { close(fd); continue; }
+            if (strstr(name, "joypad") != NULL || strstr(name, "gkd_atom") != NULL) ev_is_joy[i] = 1;
+        }
+        ev_fds[i] = fd;
+    }
+
+    /* Som de boas-vindas sutil */
+    ultraos_audio_play(SFX_PULSE);
+
+    double t0 = now_sec();
+    double last_t = t0;
+    double last_tel = t0;
+    int do_reboot = 0, do_poweroff = 0;
+
+    while (g_running) {
+        double cur = now_sec();
+        double dt = cur - last_t;
+        if (dt < 0.0 || dt > 0.25) dt = 0.033;
+        last_t = cur;
+
+        memcpy(st.prev_buttons, st.buttons, sizeof(st.buttons));
+
+        for (int i = 0; i < 8; i++) {
+            if (ev_fds[i] < 0) continue;
+            struct input_event ev;
+            while (read(ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                handle_ev(&st, &ev, ev_is_joy[i]);
+            }
+        }
+
+        /* Animacao suave da barra XMB e do boost das ondas */
+        st.cat_anim += ((float)st.cat - st.cat_anim) * 0.28f;
+        st.wave_boost *= 0.90f;
+
+        /* Atalhos globais de energia */
+        if (st.buttons[B_SEL] && st.buttons[B_STA]) {
+            st.hold_sel_sta += dt;
+            if (st.hold_sel_sta >= 1.0) { do_reboot = 1; break; }
+        } else {
+            st.hold_sel_sta = 0.0;
+        }
+
+        int do_sleep = 0;
+        if (cur >= st.pwr_cooldown_until) {
+            if (st.buttons[B_PWR]) {
+                if (!st.pwr_down_seen) {
+                    st.pwr_down_seen = 1;
+                    st.pwr_press_time = cur;
+                }
+                st.hold_pwr = cur - st.pwr_press_time;
+                if (st.hold_pwr >= 2.0) { do_poweroff = 1; break; }
+            } else if (st.pwr_down_seen) {
+                double held = cur - st.pwr_press_time;
+                st.pwr_down_seen = 0;
+                st.hold_pwr = 0.0;
+                if (held > 0.02 && held < 0.9 && st.view != VIEW_DIAG) {
+                    do_sleep = 1;
+                }
+            }
+        } else {
+            st.pwr_down_seen = 0;
+            st.hold_pwr = 0.0;
+        }
+
+        if (!do_sleep) {
+            process_actions(&st, cur, ev_fds, &do_reboot, &do_poweroff, &do_sleep);
+        }
+
+        if (do_sleep) {
+            do_deep_sleep(&st, ev_fds);
+            last_t = now_sec();
+            continue;
+        }
+
+        if (st.cfg_dirty && cur - last_tel >= 1.2) {
+            save_config(&st);
+        }
+        if (cur - last_tel >= 1.5) {
+            refresh_telemetry(&st);
+            last_tel = cur;
+        }
+
+        render_frame(&st, cur - t0, ultraos_audio_get_peak());
+        draw_toast_overlay(&st, cur);
+        blit_to_fb(fb, &vi, &fi);
+
+        struct timespec req = {0, 33000000};
+        nanosleep(&req, NULL);
+    }
+
+    if (st.cfg_dirty) save_config(&st);
+    for (int i = 0; i < 8; i++) {
+        if (ev_fds[i] >= 0) close(ev_fds[i]);
+    }
+    munmap(fb, fb_size);
+    close(fb_fd);
+    if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
+    ultraos_audio_shutdown();
+
+    if (do_reboot) {
+        sync();
+        if (system("/etc/init.d/rcK >/dev/null 2>&1") != 0) {}
+        sync();
+        reboot(LINUX_REBOOT_CMD_RESTART);
+    } else if (do_poweroff) {
+        sync();
+        if (system("/etc/init.d/rcK >/dev/null 2>&1") != 0) {}
+        sync();
+        reboot(LINUX_REBOOT_CMD_POWER_OFF);
+    }
+    return 0;
+}
