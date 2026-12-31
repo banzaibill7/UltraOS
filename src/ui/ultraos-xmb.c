@@ -1,9 +1,10 @@
 /*
- * UltraOS 0.3 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.4 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
  *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores selecionaveis)
+ *   - Wi-Fi nativo (bcmdhd RO + wpa_supplicant + iw + udhcpc), Teclado Virtual (OSK) e OTA atomico
  *   - Fontes anti-aliased PT-BR geradas por tools/build/gen-font-header.py
  *   - 2 ondas assincronas estilo PSP (#4adede + #ff9f43->#9b6bff) configuraveis
  *   - Audio nativo ALSA direto para DAC ESS ES9018K2M com SFX estilo PS5
@@ -82,8 +83,36 @@ enum {
     VIEW_XMB = 0,
     VIEW_ROMS,
     VIEW_DIAG,
-    VIEW_QUICK
+    VIEW_QUICK,
+    VIEW_WIFI,
+    VIEW_OTA,
+    VIEW_OSK
 };
+
+enum {
+    OSK_WIFI_PASS = 0,
+    OSK_WIFI_SSID,
+    OSK_OTA_TOKEN
+};
+
+enum {
+    BG_NONE = 0,
+    BG_WIFI_SCAN,
+    BG_WIFI_CONN,
+    BG_WIFI_TOGGLE,
+    BG_OTA_CHECK,
+    BG_OTA_INSTALL,
+    BG_OTA_LOCAL,
+    BG_OTA_ROLLBACK
+};
+
+#define MAX_WIFI_APS 64
+typedef struct {
+    int bars;
+    int dbm;
+    int secured;
+    char ssid[64];
+} wifi_ap_t;
 
 enum {
     B_UP = 0, B_DN, B_LT, B_RT,
@@ -234,6 +263,44 @@ typedef struct {
     char toast[96];
     double toast_until;
     float wave_boost;
+
+    /* Wi-Fi */
+    char wifi_state[24];
+    char wifi_ssid[64];
+    char wifi_ip[32];
+    char wifi_msg[96];
+    int wifi_signal;
+    int wifi_bars;
+    wifi_ap_t wifi_aps[MAX_WIFI_APS];
+    int wifi_ap_count;
+    int wifi_sel;
+    int wifi_scroll;
+
+    /* OTA */
+    char ota_state[24];
+    char ota_latest[32];
+    char ota_asset[64];
+    char ota_msg[96];
+    long ota_size;
+    int ota_progress;
+    int ota_has_backup;
+    int ota_has_token;
+    int ota_sel;
+
+    /* Teclado Virtual (OSK) */
+    int osk_purpose;
+    int osk_return_view;
+    char osk_title[96];
+    char osk_buf[128];
+    char osk_pending_ssid[64];
+    int osk_row;
+    int osk_col;
+    int osk_page; /* 0=abc, 1=ABC, 2=!@# */
+    int osk_mask;
+
+    /* Worker assincrono */
+    pid_t bg_pid;
+    int bg_kind;
 } app_t;
 
 static volatile sig_atomic_t g_running = 1;
@@ -1240,13 +1307,241 @@ static void open_platform_roms(app_t *st, int p_idx, int reset_sub) {
     st->view = VIEW_ROMS;
 }
 
-/* ---------------- Telemetria ---------------- */
+/* ---------------- Telemetria, Wi-Fi e OTA ---------------- */
+
+static void trim_crlf(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ')) {
+        s[--l] = '\0';
+    }
+}
+
+static void refresh_wifi_status(app_t *st) {
+    if (st->offline_mock) {
+        if (!st->wifi_state[0]) {
+            copy_str(st->wifi_state, sizeof(st->wifi_state), "CONNECTED");
+            copy_str(st->wifi_ssid, sizeof(st->wifi_ssid), "Casa_5G");
+            copy_str(st->wifi_ip, sizeof(st->wifi_ip), "192.168.0.42");
+            copy_str(st->wifi_msg, sizeof(st->wifi_msg), "Conectado");
+            st->wifi_signal = -52;
+            st->wifi_bars = 4;
+        }
+        return;
+    }
+
+    FILE *fp = fopen("/run/ultraos-wifi.status", "r");
+    if (!fp) {
+        if (!st->wifi_state[0]) {
+            copy_str(st->wifi_state, sizeof(st->wifi_state), "DISCONNECTED");
+            copy_str(st->wifi_msg, sizeof(st->wifi_msg), "Aguardando driver Wi-Fi...");
+        }
+        return;
+    }
+    char line[160];
+    while (fgets(line, sizeof(line), fp)) {
+        trim_crlf(line);
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *v = eq + 1;
+        if (strcmp(line, "STATE") == 0) copy_str(st->wifi_state, sizeof(st->wifi_state), v);
+        else if (strcmp(line, "SSID") == 0) copy_str(st->wifi_ssid, sizeof(st->wifi_ssid), v);
+        else if (strcmp(line, "IP") == 0) copy_str(st->wifi_ip, sizeof(st->wifi_ip), v);
+        else if (strcmp(line, "SIGNAL") == 0) st->wifi_signal = atoi(v);
+        else if (strcmp(line, "BARS") == 0) st->wifi_bars = atoi(v);
+        else if (strcmp(line, "MSG") == 0) copy_str(st->wifi_msg, sizeof(st->wifi_msg), v);
+    }
+    fclose(fp);
+    if (st->wifi_bars < 0) st->wifi_bars = 0;
+    if (st->wifi_bars > 4) st->wifi_bars = 4;
+}
+
+static void refresh_wifi_scan(app_t *st) {
+    if (st->offline_mock) return;
+    FILE *fp = fopen("/run/ultraos-wifi.scan", "r");
+    if (!fp) return;
+    int n = 0;
+    char line[160];
+    while (fgets(line, sizeof(line), fp) && n < MAX_WIFI_APS) {
+        trim_crlf(line);
+        char *p1 = strchr(line, '|');
+        if (!p1) continue;
+        *p1++ = '\0';
+        char *p2 = strchr(p1, '|');
+        if (!p2) continue;
+        *p2++ = '\0';
+        char *p3 = strchr(p2, '|');
+        if (!p3) continue;
+        *p3++ = '\0';
+        if (!*p3) continue;
+        st->wifi_aps[n].bars = atoi(line);
+        st->wifi_aps[n].dbm = atoi(p1);
+        st->wifi_aps[n].secured = (strcmp(p2, "WPA") == 0) ? 1 : 0;
+        copy_str(st->wifi_aps[n].ssid, sizeof(st->wifi_aps[n].ssid), p3);
+        n++;
+    }
+    fclose(fp);
+    st->wifi_ap_count = n;
+}
+
+static void refresh_ota_status(app_t *st) {
+    if (st->offline_mock) {
+        if (!st->ota_state[0]) {
+            copy_str(st->ota_state, sizeof(st->ota_state), "IDLE");
+            copy_str(st->ota_msg, sizeof(st->ota_msg), "Pronto para verificar atualizações");
+        }
+        return;
+    }
+
+    FILE *fp = fopen("/run/ultraos-ota.status", "r");
+    if (!fp) {
+        if (!st->ota_state[0]) {
+            copy_str(st->ota_state, sizeof(st->ota_state), "IDLE");
+            copy_str(st->ota_msg, sizeof(st->ota_msg), "Pronto para verificar atualizações");
+        }
+        st->ota_has_backup = (access("/boot/ultraos/backup/rootfs.squashfs.prev", F_OK) == 0 ||
+                              access("/boot/ultraos/backup/initrd.uimg", F_OK) == 0) ? 1 : 0;
+        struct stat sb;
+        st->ota_has_token = (stat("/data/ota-token.txt", &sb) == 0 && sb.st_size > 0) ? 1 : 0;
+        return;
+    }
+    char line[192];
+    while (fgets(line, sizeof(line), fp)) {
+        trim_crlf(line);
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *v = eq + 1;
+        if (strcmp(line, "STATE") == 0) copy_str(st->ota_state, sizeof(st->ota_state), v);
+        else if (strcmp(line, "LATEST") == 0) copy_str(st->ota_latest, sizeof(st->ota_latest), v);
+        else if (strcmp(line, "ASSET") == 0) copy_str(st->ota_asset, sizeof(st->ota_asset), v);
+        else if (strcmp(line, "SIZE") == 0) st->ota_size = atol(v);
+        else if (strcmp(line, "PROGRESS") == 0) st->ota_progress = atoi(v);
+        else if (strcmp(line, "HAS_BACKUP") == 0) st->ota_has_backup = atoi(v);
+        else if (strcmp(line, "HAS_TOKEN") == 0) st->ota_has_token = atoi(v);
+        else if (strcmp(line, "MSG") == 0) copy_str(st->ota_msg, sizeof(st->ota_msg), v);
+    }
+    fclose(fp);
+    if (st->ota_progress < 0) st->ota_progress = 0;
+    if (st->ota_progress > 100) st->ota_progress = 100;
+}
+
+static void save_ota_token(app_t *st, const char *tok) {
+    if (st->offline_mock) return;
+    if (!tok || !tok[0]) {
+        unlink("/data/ota-token.txt");
+        sync();
+        st->ota_has_token = 0;
+        show_toast(st, "Token OTA removido (modo público)", 2.0);
+        return;
+    }
+    const char *tmp = "/data/ota-token.txt.tmp";
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        show_toast(st, "Falha ao salvar token OTA", 2.0);
+        return;
+    }
+    size_t l = strlen(tok);
+    if (write(fd, tok, l) == (ssize_t)l && write(fd, "\n", 1) == 1) {
+        fsync(fd);
+        close(fd);
+        rename(tmp, "/data/ota-token.txt");
+        sync();
+        st->ota_has_token = 1;
+        show_toast(st, "Token OTA salvo em /data/ota-token.txt", 2.0);
+    } else {
+        close(fd);
+        unlink(tmp);
+        show_toast(st, "Erro de escrita ao salvar token", 2.0);
+    }
+}
+
+static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, const char *a2, const char *a3) {
+    if (st->offline_mock) return 0;
+    if (st->bg_pid > 0) {
+        show_toast(st, "Aguarde a tarefa atual terminar...", 1.6);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 2) close(devnull);
+        }
+        char *const argv[] = {
+            (char *)bin,
+            (char *)a1,
+            (char *)a2,
+            (char *)a3,
+            NULL
+        };
+        execv(bin, argv);
+        _exit(127);
+    }
+    if (pid < 0) {
+        show_toast(st, "Falha ao iniciar tarefa em background", 2.0);
+        return -1;
+    }
+    st->bg_pid = pid;
+    st->bg_kind = kind;
+    return 0;
+}
+
+static void poll_bg_task(app_t *st) {
+    if (st->bg_pid <= 0) return;
+    int ws = 0;
+    pid_t w = waitpid(st->bg_pid, &ws, WNOHANG);
+    if (w == 0) return;
+
+    int kind = st->bg_kind;
+    st->bg_pid = 0;
+    st->bg_kind = BG_NONE;
+    int ok = (w > 0 && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+
+    if (kind == BG_WIFI_SCAN) {
+        refresh_wifi_scan(st);
+        refresh_wifi_status(st);
+        if (ok) {
+            ultraos_audio_play(SFX_CHIME);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "%d rede(s) encontrada(s)", st->wifi_ap_count);
+            show_toast(st, msg, 2.0);
+        } else {
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, st->wifi_msg[0] ? st->wifi_msg : "Falha ao buscar redes Wi-Fi", 2.4);
+        }
+    } else if (kind == BG_WIFI_CONN) {
+        refresh_wifi_status(st);
+        if (ok) {
+            ultraos_audio_play(SFX_CHIME);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Conectado: %.32s (%.24s)", st->wifi_ssid, st->wifi_ip);
+            show_toast(st, msg, 2.5);
+        } else {
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, st->wifi_msg[0] ? st->wifi_msg : "Falha ao conectar Wi-Fi", 2.8);
+        }
+    } else if (kind == BG_WIFI_TOGGLE) {
+        refresh_wifi_status(st);
+        ultraos_audio_play(ok ? SFX_ITEM_MOVE : SFX_BACK);
+        show_toast(st, st->wifi_msg[0] ? st->wifi_msg : "Wi-Fi atualizado", 1.8);
+    } else if (kind == BG_OTA_CHECK || kind == BG_OTA_INSTALL || kind == BG_OTA_LOCAL || kind == BG_OTA_ROLLBACK) {
+        refresh_ota_status(st);
+        ultraos_audio_play(ok ? SFX_CHIME : SFX_BACK);
+        show_toast(st, st->ota_msg[0] ? st->ota_msg : (ok ? "Operação OTA concluída" : "Erro no OTA"), 3.0);
+    }
+}
 
 static void refresh_telemetry(app_t *st) {
     ultraos_audio_get_info(st->audio_info, sizeof(st->audio_info));
     if (!st->last_launch[0]) {
         copy_str(st->last_launch, sizeof(st->last_launch), "Nenhum jogo aberto");
     }
+    refresh_wifi_status(st);
+    refresh_ota_status(st);
 
     if (st->offline_mock) {
         st->temp_mc = 34200;
@@ -1378,9 +1673,9 @@ static void draw_psp_waves(uint32_t *dst, double t, int wave_mode, float boost) 
 }
 
 static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float peak) {
-    /* Modulo 1: Texto gravado ULTRAOS + carimbo 0.3 */
+    /* Modulo 1: Texto gravado ULTRAOS + carimbo 0.4 */
     draw_utf8_centered(dst, &UF_XL, 46, 36, 326, 56, "ULTRAOS", RGB(22, 26, 33));
-    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "0.3 · GKD ULTRA", RGB(42, 48, 56));
+    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "0.4 · GKD ULTRA", RGB(42, 48, 56));
 
     /* Modulo 2: Barra espectral LED de 8 segmentos */
     const uint32_t spec[8] = {
@@ -1406,10 +1701,19 @@ static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float 
         fill_rect(dst, 938 + i * 9, 108 - h, 4, h, RGB(58, 126, 102));
     }
 
-    /* Modulo 4: Wi-Fi (aguardando 0.3), Bateria, Volume e Relogio */
+    /* Modulo 4: Wi-Fi ao vivo, Bateria, Volume e Relogio */
+    int is_conn = (strcmp(st->wifi_state, "CONNECTED") == 0);
+    int is_conn_ing = (strcmp(st->wifi_state, "CONNECTING") == 0);
+    int pulse_bar = ((int)(t * 4.0)) % 4;
     for (int i = 0; i < 4; i++) {
         int bh = 12 + i * 8;
-        fill_rect(dst, 1122 + i * 12, 90 - bh, 7, bh, RGB(68, 78, 92));
+        uint32_t wcol = RGB(68, 78, 92);
+        if (is_conn && i < st->wifi_bars) {
+            wcol = RGB(74, 222, 222);
+        } else if (is_conn_ing && i <= pulse_bar) {
+            wcol = RGB(255, 159, 67);
+        }
+        fill_rect(dst, 1122 + i * 12, 90 - bh, 7, bh, wcol);
     }
     draw_round_border(dst, 1188, 56, 58, 32, 5, 2, RGB(110, 247, 178), 255);
     fill_rect(dst, 1246, 65, 6, 14, RGB(110, 247, 178));
@@ -1597,8 +1901,10 @@ static const char *perf_mode_label(int m) {
     return "Equil.";
 }
 
-#define SYS_COUNT 10
+#define SYS_COUNT 12
 static const char *SYS_LABELS[SYS_COUNT] = {
+    "Wi-Fi",
+    "Atualização OTA",
     "Brilho da Tela",
     "Volume DAC (ES9018K2M)",
     "SFX da Interface (PS5)",
@@ -1683,8 +1989,8 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
         draw_utf8_ellipsis(dst, &UF_SM, rx + 40, ry + 668, rw - 80,
                            p->is_pico8 ? "PICO-8 integrado em Jogos · .p8 / .p8.png"
-                                       : (p->core_alt ? "Core trocável [Y] · Wi-Fi/RA em 0.4"
-                                                      : "RetroAchievements online em 0.4"),
+                                       : (p->core_alt ? "Core trocável [Y] · RA online em 0.5"
+                                                      : "RetroAchievements online em 0.5"),
                            RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, p->count > 0 ? 12 : 4);
     } else if (st->cat == CAT_PORTS) {
@@ -1700,7 +2006,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "Ports & PortMaster", RGB(240, 246, 252));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
-        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM 0.4", RGB(110, 247, 178));
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM 0.5", RGB(110, 247, 178));
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Itens detectados no cartão:", RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->port_count > 1) ? 14 : 6);
     } else if (st->cat == CAT_MUSICA) {
@@ -1718,7 +2024,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "ALSA DIRETO · 48 KHZ · BIT-PERFECT", RGB(110, 247, 178));
         char vline[64];
-        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em 0.4", st->cfg.volume_pct);
+        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em 0.5", st->cfg.volume_pct);
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, vline, RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->cfg.volume_pct * 24 + 50) / 100);
     } else if (st->cat == CAT_CONQUISTAS) {
@@ -1729,18 +2035,21 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
                       cur_sel == 0, RGB(250, 204, 21));
         draw_list_row(dst, lx, ly + (rh + gap), lw, rh,
                       "Conta & Sincronização",
-                      "Em 0.4",
+                      "Em 0.5",
                       cur_sel == 1, RGB(155, 107, 255));
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "RetroAchievements", RGB(240, 246, 252));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430,
                           st->cfg.ra_mode ? "HARD" : "SOFT",
-                          "Wi-Fi + login chegam na fase 0.4",
+                          "Login e conquistas online em 0.5",
                           RGB(250, 204, 21));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76,
                            st->cfg.ra_mode ? "MODO: HARDCORE (SALVO NO SD)" : "MODO: SOFTCORE (SALVO NO SD)",
                            RGB(110, 247, 178));
-        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Progresso Global: aguardando rede", RGB(174, 186, 202));
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668,
+                  (strcmp(st->wifi_state, "CONNECTED") == 0) ? "Wi-Fi conectado · sync RA em 0.5"
+                                                             : "Conecte o Wi-Fi em Sistema → Wi-Fi",
+                  RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, st->cfg.ra_mode ? 18 : 10);
     } else {
         /* CAT_SISTEMA */
@@ -1751,85 +2060,126 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             if (idx >= SYS_COUNT) break;
             char val[24] = "";
             switch (idx) {
-            case 0: snprintf(val, sizeof(val), "%d%%", st->cfg.brightness_pct); break;
-            case 1: snprintf(val, sizeof(val), "%d%%", st->cfg.volume_pct); break;
-            case 2: copy_str(val, sizeof(val), sfx_mode_label(st->cfg.sfx_mode)); break;
-            case 3: copy_str(val, sizeof(val), wave_mode_label(st->cfg.wave_mode)); break;
-            case 4: copy_str(val, sizeof(val), perf_mode_label(st->cfg.perf_mode)); break;
-            case 5: copy_str(val, sizeof(val), "TOCAR"); break;
-            case 6: copy_str(val, sizeof(val), "ABRIR"); break;
-            case 7: copy_str(val, sizeof(val), "MEM"); break;
-            case 8: copy_str(val, sizeof(val), "REBOOT"); break;
-            case 9: copy_str(val, sizeof(val), "OFF"); break;
+            case 0:
+                if (strcmp(st->wifi_state, "CONNECTED") == 0) copy_str(val, sizeof(val), "ON");
+                else if (strcmp(st->wifi_state, "CONNECTING") == 0) copy_str(val, sizeof(val), "...");
+                else if (strcmp(st->wifi_state, "OFF") == 0) copy_str(val, sizeof(val), "OFF");
+                else copy_str(val, sizeof(val), "ABRIR");
+                break;
+            case 1:
+                if (strcmp(st->ota_state, "AVAILABLE") == 0 && st->ota_latest[0]) {
+                    copy_str(val, sizeof(val), st->ota_latest);
+                } else if (strcmp(st->ota_state, "READY_REBOOT") == 0) {
+                    copy_str(val, sizeof(val), "REBOOT");
+                } else {
+                    copy_str(val, sizeof(val), "0.4");
+                }
+                break;
+            case 2: snprintf(val, sizeof(val), "%d%%", st->cfg.brightness_pct); break;
+            case 3: snprintf(val, sizeof(val), "%d%%", st->cfg.volume_pct); break;
+            case 4: copy_str(val, sizeof(val), sfx_mode_label(st->cfg.sfx_mode)); break;
+            case 5: copy_str(val, sizeof(val), wave_mode_label(st->cfg.wave_mode)); break;
+            case 6: copy_str(val, sizeof(val), perf_mode_label(st->cfg.perf_mode)); break;
+            case 7: copy_str(val, sizeof(val), "TOCAR"); break;
+            case 8: copy_str(val, sizeof(val), "ABRIR"); break;
+            case 9: copy_str(val, sizeof(val), "MEM"); break;
+            case 10: copy_str(val, sizeof(val), "REBOOT"); break;
+            case 11: copy_str(val, sizeof(val), "OFF"); break;
             default: break;
             }
-            uint32_t acc = (idx == 9) ? RGB(244, 114, 182)
-                         : ((idx == 8 || idx == 7) ? RGB(255, 159, 67) : RGB(74, 222, 222));
+            uint32_t acc = (idx == 11) ? RGB(244, 114, 182)
+                         : ((idx == 10 || idx == 9) ? RGB(255, 159, 67)
+                         : ((idx == 1 && strcmp(st->ota_state, "AVAILABLE") == 0) ? RGB(110, 247, 178)
+                         : RGB(74, 222, 222)));
             draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
                           SYS_LABELS[idx], val, (idx == cur_sel), acc);
         }
 
         const char *big = "SYS";
-        char sub[96];
-        char oled[96];
+        char sub[128];
+        char oled[128];
         int meter = 12;
         uint32_t acc = RGB(74, 222, 222);
 
         switch (cur_sel) {
         case 0:
+            big = "WIFI";
+            if (strcmp(st->wifi_state, "CONNECTED") == 0) {
+                snprintf(sub, sizeof(sub), "%.36s · %s", st->wifi_ssid, st->wifi_ip);
+                snprintf(oled, sizeof(oled), "CONECTADO · %d dBm · [A] GERENCIAR", st->wifi_signal);
+                meter = st->wifi_bars * 6;
+            } else {
+                copy_str(sub, sizeof(sub), st->wifi_msg[0] ? st->wifi_msg : "bcmdhd RO + wpa_supplicant");
+                copy_str(oled, sizeof(oled), "PRESSIONE [A] PARA CONFIGURAR");
+                meter = (strcmp(st->wifi_state, "CONNECTING") == 0) ? 10 : 0;
+                acc = RGB(255, 159, 67);
+            }
+            break;
+        case 1:
+            big = "OTA";
+            copy_str(sub, sizeof(sub), st->ota_msg[0] ? st->ota_msg : "Atualização atômica 100% microSD");
+            snprintf(oled, sizeof(oled), "ATUAL: 0.4 · ALVO: %s", st->ota_latest[0] ? st->ota_latest : "VERIFICAR");
+            meter = (st->ota_progress * 24 + 50) / 100;
+            if (strcmp(st->ota_state, "AVAILABLE") == 0 || strcmp(st->ota_state, "READY_REBOOT") == 0) {
+                acc = RGB(110, 247, 178);
+            } else {
+                acc = RGB(155, 107, 255);
+            }
+            break;
+        case 2:
             big = "LUZ";
             snprintf(sub, sizeof(sub), "Brilho PWM: %d / %d", st->cur_backlight, st->max_backlight);
             snprintf(oled, sizeof(oled), "BACKLIGHT · %d%% · ←/→ AJUSTA", st->cfg.brightness_pct);
             meter = (st->cfg.brightness_pct * 24 + 50) / 100;
             break;
-        case 1:
+        case 3:
             big = "DAC";
             copy_str(sub, sizeof(sub), st->audio_info);
             snprintf(oled, sizeof(oled), "ES9018K2M · VOLUME %d%%", st->cfg.volume_pct);
             meter = (st->cfg.volume_pct * 24 + 50) / 100;
             acc = RGB(255, 159, 67);
             break;
-        case 2:
+        case 4:
             big = "SFX";
             copy_str(sub, sizeof(sub), "Assinatura espacial estilo PS5");
             snprintf(oled, sizeof(oled), "SFX: %s · ←/→ OU [A]", sfx_mode_label(st->cfg.sfx_mode));
             meter = st->cfg.sfx_mode * 12;
             acc = RGB(155, 107, 255);
             break;
-        case 3:
+        case 5:
             big = "PSP";
             copy_str(sub, sizeof(sub), "2 ondas assíncronas em cores");
             snprintf(oled, sizeof(oled), "ONDAS: %s · ←/→ OU [A]", wave_mode_label(st->cfg.wave_mode));
             meter = st->cfg.wave_mode * 8;
             break;
-        case 4:
+        case 6:
             big = "CPU";
             copy_str(sub, sizeof(sub), "policy0 (A53) + policy4 (A72)");
             snprintf(oled, sizeof(oled), "PERFIL: %s", perf_mode_label(st->cfg.perf_mode));
             meter = (st->cfg.perf_mode == 1) ? 8 : ((st->cfg.perf_mode == 2) ? 24 : 16);
             acc = RGB(255, 159, 67);
             break;
-        case 5:
+        case 7:
             big = "PS5";
             copy_str(sub, sizeof(sub), "Sequência de 4 SFX no DAC");
             copy_str(oled, sizeof(oled), "PRESSIONE [A] PARA TESTAR");
             meter = 20;
             acc = RGB(155, 107, 255);
             break;
-        case 6:
+        case 8:
             big = "DIAG";
             copy_str(sub, sizeof(sub), "eMMC RO · /stock · Botões + TMR");
             snprintf(oled, sizeof(oled), "EMMC ESCRITAS: %s SETORES", st->emmc_wr);
             meter = (strcmp(st->emmc_wr, "0") == 0) ? 24 : 12;
             break;
-        case 7:
+        case 9:
             big = "SLEEP";
             copy_str(sub, sizeof(sub), "Suspensão profunda + restore DAC");
             copy_str(oled, sizeof(oled), "TOQUE CURTO EM POWER OU [A]");
             meter = 14;
             acc = RGB(255, 159, 67);
             break;
-        case 8:
+        case 10:
             big = "BOOT";
             copy_str(sub, sizeof(sub), "Sync FAT32 + reinício limpo");
             copy_str(oled, sizeof(oled), "ATALHO: SEGURAR SEL+STA (1S)");
@@ -1873,8 +2223,283 @@ static void draw_kv_card(uint32_t *dst, int x, int y, int w, const char *k, cons
     draw_utf8_ellipsis(dst, &UF_MD, x + 28, y + 46, w - 44, v, vcol);
 }
 
+static const char *OSK_PAGES[3][4] = {
+    {
+        "1234567890-=",
+        "qwertyuiop[]",
+        "asdfghjkl;'\\",
+        "zxcvbnm,./_ "
+    },
+    {
+        "!@#$%^&*()_+",
+        "QWERTYUIOP{}",
+        "ASDFGHJKL:\"|",
+        "ZXCVBNM<>?~ "
+    },
+    {
+        "1234567890@#",
+        "!$%^&*()-_=+",
+        "[]{}|;:'\",.<",
+        ">/?`~\\!@#$_ "
+    }
+};
+
+static void open_osk(app_t *st, int purpose, int ret_view, const char *title, const char *initial, int mask) {
+    st->osk_purpose = purpose;
+    st->osk_return_view = ret_view;
+    copy_str(st->osk_title, sizeof(st->osk_title), title);
+    copy_str(st->osk_buf, sizeof(st->osk_buf), initial ? initial : "");
+    st->osk_row = 1;
+    st->osk_col = 0;
+    st->osk_page = 0;
+    st->osk_mask = mask ? 1 : 0;
+    st->view = VIEW_OSK;
+}
+
+static void draw_wifi_view(uint32_t *dst, const app_t *st) {
+    draw_utf8(dst, &UF_LG, 54, 186, "WI-FI  //  ULTRAOS 0.4", RGB(236, 244, 252));
+    fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
+    fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
+
+    const int lx = 56, ly = 266, lw = 812, rh = 90, gap = 14, visible = 9;
+    int total = 3 + st->wifi_ap_count;
+    int is_off = (strcmp(st->wifi_state, "OFF") == 0);
+    int is_conn = (strcmp(st->wifi_state, "CONNECTED") == 0);
+
+    for (int vi = 0; vi < visible; vi++) {
+        int idx = st->wifi_scroll + vi;
+        if (idx >= total) break;
+        char label[96];
+        char badge[24];
+        uint32_t acc = RGB(74, 222, 222);
+        if (idx == 0) {
+            copy_str(label, sizeof(label), is_off ? "Ativar Wi-Fi" : "Desativar Wi-Fi");
+            copy_str(badge, sizeof(badge), is_off ? "OFF" : "ON");
+            acc = is_off ? RGB(244, 114, 182) : RGB(110, 247, 178);
+        } else if (idx == 1) {
+            copy_str(label, sizeof(label), (st->bg_kind == BG_WIFI_SCAN) ? "Buscando redes..." : "Buscar Redes Próximas");
+            copy_str(badge, sizeof(badge), (st->bg_kind == BG_WIFI_SCAN) ? "..." : "SCAN");
+            acc = RGB(255, 159, 67);
+        } else if (idx == 2) {
+            copy_str(label, sizeof(label), "Rede Manual (SSID)");
+            copy_str(badge, sizeof(badge), "SSID");
+            acc = RGB(155, 107, 255);
+        } else {
+            const wifi_ap_t *ap = &st->wifi_aps[idx - 3];
+            int active_ap = (is_conn && strcmp(st->wifi_ssid, ap->ssid) == 0);
+            if (active_ap) snprintf(label, sizeof(label), "✓ %s", ap->ssid);
+            else copy_str(label, sizeof(label), ap->ssid);
+            snprintf(badge, sizeof(badge), "%s %d/4", ap->secured ? "WPA" : "ABR", ap->bars);
+            acc = active_ap ? RGB(110, 247, 178) : (ap->bars >= 3 ? RGB(74, 222, 222) : RGB(255, 159, 67));
+        }
+        draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh, label, badge, (idx == st->wifi_sel), acc);
+    }
+
+    const int rx = 910, ry = 266, rw = 636, rh_p = 1018;
+    draw_bevel_panel(dst, rx, ry, rw, rh_p, 20, RGB(18, 22, 28), 234);
+    uint32_t acc = is_conn ? RGB(110, 247, 178)
+                 : ((strcmp(st->wifi_state, "CONNECTING") == 0 || st->bg_kind == BG_WIFI_SCAN)
+                    ? RGB(255, 159, 67) : RGB(74, 222, 222));
+    const char *big = (st->bg_kind == BG_WIFI_SCAN) ? "SCAN" : (is_conn ? "WIFI" : (is_off ? "OFF" : "WIFI"));
+    draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, big,
+                      st->wifi_msg[0] ? st->wifi_msg : "bcmdhd RO + wpa_supplicant", acc);
+
+    char st_txt[48];
+    copy_str(st_txt, sizeof(st_txt),
+             is_conn ? "CONECTADO" : (strcmp(st->wifi_state, "CONNECTING") == 0 ? "CONECTANDO..." : (is_off ? "DESATIVADO" : "DESCONECTADO")));
+    draw_kv_card(dst, rx + 36, ry + 458, rw - 72, "STATUS DA REDE", st_txt, acc);
+    draw_kv_card(dst, rx + 36, ry + 568, rw - 72, "REDE (SSID)",
+                 st->wifi_ssid[0] ? st->wifi_ssid : "—", RGB(236, 244, 252));
+    draw_kv_card(dst, rx + 36, ry + 678, rw - 72, "ENDEREÇO IP",
+                 st->wifi_ip[0] ? st->wifi_ip : "—", RGB(74, 222, 222));
+
+    char sig_l[64];
+    if (is_conn && st->wifi_signal != 0) snprintf(sig_l, sizeof(sig_l), "Sinal: %d dBm (%d/4 barras)", st->wifi_signal, st->wifi_bars);
+    else copy_str(sig_l, sizeof(sig_l), "Sinal: aguardando conexão");
+    draw_utf8(dst, &UF_SM, rx + 40, ry + 808, sig_l, RGB(174, 186, 202));
+    draw_led_meter(dst, rx + 36, ry + 846, rw - 72, 24, is_conn ? (st->wifi_bars * 6) : 0);
+    draw_utf8_ellipsis(dst, &UF_SM, rx + 40, ry + 914, rw - 80,
+                       "Dica: também aceita /wifi.txt no SD", RGB(148, 162, 180));
+}
+
+static void draw_ota_view(uint32_t *dst, const app_t *st) {
+    draw_utf8(dst, &UF_LG, 54, 186, "ATUALIZAÇÃO OTA  //  ULTRAOS 0.4", RGB(236, 244, 252));
+    fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
+    fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
+
+    const int lx = 56, ly = 266, lw = 812, rh = 98, gap = 16;
+    const char *labels[6] = {
+        "Verificar Atualizações",
+        "Baixar e Instalar OTA",
+        "Instalar ZIP Local (microSD)",
+        "Configurar Token GitHub",
+        "Restaurar Backup",
+        "Reiniciar para Aplicar"
+    };
+    for (int i = 0; i < 6; i++) {
+        char badge[24] = "";
+        uint32_t acc = RGB(74, 222, 222);
+        switch (i) {
+        case 0:
+            copy_str(badge, sizeof(badge), (st->bg_kind == BG_OTA_CHECK) ? "..." : "CHECK");
+            break;
+        case 1:
+            if (st->bg_kind == BG_OTA_INSTALL) {
+                snprintf(badge, sizeof(badge), "%d%%", st->ota_progress);
+                acc = RGB(255, 159, 67);
+            } else if (strcmp(st->ota_state, "AVAILABLE") == 0 && st->ota_latest[0]) {
+                copy_str(badge, sizeof(badge), st->ota_latest);
+                acc = RGB(110, 247, 178);
+            } else {
+                copy_str(badge, sizeof(badge), "OTA");
+            }
+            break;
+        case 2:
+            copy_str(badge, sizeof(badge), (st->bg_kind == BG_OTA_LOCAL) ? "..." : "ZIP");
+            acc = RGB(255, 159, 67);
+            break;
+        case 3:
+            copy_str(badge, sizeof(badge), st->ota_has_token ? "ATIVO" : "OPT");
+            acc = st->ota_has_token ? RGB(110, 247, 178) : RGB(155, 107, 255);
+            break;
+        case 4:
+            copy_str(badge, sizeof(badge), st->ota_has_backup ? "OK" : "VAZIO");
+            acc = st->ota_has_backup ? RGB(255, 159, 67) : RGB(120, 132, 148);
+            break;
+        default:
+            copy_str(badge, sizeof(badge), "BOOT");
+            acc = (strcmp(st->ota_state, "READY_REBOOT") == 0) ? RGB(110, 247, 178) : RGB(244, 114, 182);
+            break;
+        }
+        draw_list_row(dst, lx, ly + i * (rh + gap), lw, rh, labels[i], badge, (i == st->ota_sel), acc);
+    }
+
+    draw_bevel_panel(dst, lx, 980, lw, 290, 18, RGB(14, 18, 24), 228);
+    draw_utf8(dst, &UF_MD, lx + 30, 1008, "SEGURANÇA & MODO PRIVADO", RGB(255, 159, 67));
+    draw_utf8_ellipsis(dst, &UF_SM, lx + 30, 1062, lw - 60, "• ZIP local: /ultraos-update.zip na raiz do SD", RGB(214, 224, 236));
+    draw_utf8_ellipsis(dst, &UF_SM, lx + 30, 1102, lw - 60, "• Repo privado: torne público ou use Token OTA", RGB(214, 224, 236));
+    draw_utf8_ellipsis(dst, &UF_SM, lx + 30, 1142, lw - 60, "• Validação SHA-256 + backup + rollback no initrd", RGB(110, 247, 178));
+    draw_utf8_ellipsis(dst, &UF_SM, lx + 30, 1182, lw - 60, "• Log detalhado: /data/ultraos-ota.log", RGB(152, 166, 184));
+    draw_utf8_ellipsis(dst, &UF_SM, lx + 30, 1222, lw - 60, "Zero escritas no eMMC (100% microSD).", RGB(110, 247, 178));
+
+    const int rx = 910, ry = 266, rw = 636, rh_p = 1018;
+    draw_bevel_panel(dst, rx, ry, rw, rh_p, 20, RGB(18, 22, 28), 234);
+    int is_ready = (strcmp(st->ota_state, "READY_REBOOT") == 0);
+    int is_avail = (strcmp(st->ota_state, "AVAILABLE") == 0);
+    int is_err = (strcmp(st->ota_state, "ERROR") == 0);
+    uint32_t acc = is_err ? RGB(244, 114, 182) : ((is_ready || is_avail) ? RGB(110, 247, 178) : RGB(155, 107, 255));
+    const char *big = is_ready ? "✓ OK" : (is_avail && st->ota_latest[0] ? st->ota_latest : "OTA");
+    draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, big,
+                      st->ota_msg[0] ? st->ota_msg : "Pronto para verificar atualizações", acc);
+
+    draw_kv_card(dst, rx + 36, ry + 458, rw - 72, "VERSÃO INSTALADA", "UltraOS 0.4", RGB(74, 222, 222));
+    draw_kv_card(dst, rx + 36, ry + 568, rw - 72, "DISPONÍVEL NO GITHUB",
+                 st->ota_latest[0] ? st->ota_latest : "—", acc);
+    char tok_sz[96];
+    if (st->ota_size > 0) {
+        snprintf(tok_sz, sizeof(tok_sz), "%.2f MB · Token: %s",
+                 (double)st->ota_size / (1024.0 * 1024.0), st->ota_has_token ? "Ativo" : "Não");
+    } else {
+        snprintf(tok_sz, sizeof(tok_sz), "Token: %s · Backup: %s",
+                 st->ota_has_token ? "Ativo" : "Não", st->ota_has_backup ? "Sim" : "Não");
+    }
+    draw_kv_card(dst, rx + 36, ry + 678, rw - 72, "PACOTE / AUTENTICAÇÃO", tok_sz, RGB(236, 244, 252));
+
+    char prog_l[64];
+    snprintf(prog_l, sizeof(prog_l), "Progresso: %d%% · Estado: %s", st->ota_progress, st->ota_state[0] ? st->ota_state : "IDLE");
+    draw_utf8_ellipsis(dst, &UF_SM, rx + 40, ry + 808, rw - 80, prog_l, RGB(174, 186, 202));
+    draw_led_meter(dst, rx + 36, ry + 846, rw - 72, 24, (st->ota_progress * 24 + 50) / 100);
+    draw_utf8_ellipsis(dst, &UF_SM, rx + 40, ry + 914, rw - 80,
+                       "Repo: banzaibill7/UltraOS", RGB(148, 162, 180));
+}
+
+static void draw_osk_view(uint32_t *dst, const app_t *st) {
+    draw_utf8_ellipsis(dst, &UF_LG, 80, 182, 1440, st->osk_title, RGB(236, 244, 252));
+    fill_rect(dst, 80, 228, 520, 3, RGB(74, 222, 222));
+    fill_rect(dst, 600, 228, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1060, 228, 460, 3, RGB(155, 107, 255));
+
+    /* Campo de texto OLED */
+    draw_bevel_panel(dst, 80, 258, 1440, 106, 16, RGB(8, 13, 18), 255);
+    char disp[140];
+    size_t len = strlen(st->osk_buf);
+    if (st->osk_mask && len > 0) {
+        size_t show = (len > 48) ? 48 : len;
+        for (size_t i = 0; i < show; i++) disp[i] = '*';
+        disp[show] = '_';
+        disp[show + 1] = '\0';
+    } else if (len > 36) {
+        snprintf(disp, sizeof(disp), "...%.36s_", st->osk_buf + (len - 36));
+    } else {
+        snprintf(disp, sizeof(disp), "%.127s_", st->osk_buf);
+    }
+    draw_utf8_ellipsis(dst, &UF_LG, 114, 290, 1260, disp, RGB(110, 247, 178));
+    char clen[24];
+    snprintf(clen, sizeof(clen), "%d/127", (int)len);
+    draw_utf8(dst, &UF_SM, 1412, 299, clen, RGB(148, 162, 180));
+
+    /* Abas de pagina */
+    const char *pnames[3] = { "abc", "ABC", "!@#" };
+    for (int p = 0; p < 3; p++) {
+        int active = (st->osk_page == p);
+        fill_round_rect_alpha(dst, 80 + p * 138, 386, 124, 46, 10,
+                              active ? RGB(74, 222, 222) : RGB(22, 28, 36), 255);
+        draw_utf8_centered(dst, &UF_SM, 80 + p * 138, 386, 124, 46, pnames[p],
+                           active ? RGB(10, 14, 20) : RGB(180, 192, 208));
+    }
+    draw_utf8(dst, &UF_SM, 1250, 398,
+              st->osk_mask ? "MODO: OCULTO [SEL]" : "MODO: VISÍVEL [SEL]", RGB(174, 186, 202));
+
+    /* Grade 4x12 */
+    const int x0 = 80, y0 = 456, kw = 110, kh = 116, g = 11, gv = 14;
+    for (int r = 0; r < 4; r++) {
+        const char *row_s = OSK_PAGES[st->osk_page][r];
+        for (int c = 0; c < 12; c++) {
+            int sel = (st->osk_row == r && st->osk_col == c);
+            int kx = x0 + c * (kw + g);
+            int ky = y0 + r * (kh + gv);
+            if (sel) {
+                fill_round_rect_alpha(dst, kx, ky, kw, kh, 12, RGB(74, 222, 222), 255);
+                draw_round_border(dst, kx, ky, kw, kh, 12, 3, RGB(255, 159, 67), 255);
+            } else {
+                draw_bevel_panel(dst, kx, ky, kw, kh, 12, RGB(22, 27, 35), 245);
+            }
+            char ch_s[8];
+            if (row_s[c] == ' ') copy_str(ch_s, sizeof(ch_s), "SPC");
+            else { ch_s[0] = row_s[c]; ch_s[1] = '\0'; }
+            draw_utf8_centered(dst, (row_s[c] == ' ') ? &UF_SM : &UF_LG,
+                               kx, ky, kw, kh, ch_s,
+                               sel ? RGB(10, 14, 20) : RGB(230, 238, 248));
+        }
+    }
+
+    /* Linha de acoes (row 4, 4 botoes largos) */
+    const char *acts[4] = { "ESPAÇO", "APAGAR", "TROCAR PÁGINA", "✓ CONFIRMAR" };
+    const int aw = 344, ag = 21, ay = 994, ah = 98;
+    for (int c = 0; c < 4; c++) {
+        int sel = (st->osk_row == 4 && st->osk_col == c);
+        int ax = 80 + c * (aw + ag);
+        uint32_t bg = (c == 3) ? RGB(28, 72, 60) : ((c == 1) ? RGB(68, 30, 44) : RGB(26, 32, 42));
+        if (sel) {
+            fill_round_rect_alpha(dst, ax, ay, aw, ah, 14, (c == 3) ? RGB(110, 247, 178) : RGB(74, 222, 222), 255);
+            draw_round_border(dst, ax, ay, aw, ah, 14, 3, RGB(255, 159, 67), 255);
+            draw_utf8_centered(dst, &UF_MD, ax, ay, aw, ah, acts[c], RGB(10, 14, 20));
+        } else {
+            draw_bevel_panel(dst, ax, ay, aw, ah, 14, bg, 250);
+            draw_utf8_centered(dst, &UF_MD, ax, ay, aw, ah, acts[c],
+                               (c == 3) ? RGB(110, 247, 178) : RGB(224, 232, 242));
+        }
+    }
+
+    draw_utf8_centered(dst, &UF_SM, 80, 1138, 1440, 38,
+                       "Deixe vazio e confirme em Senha Wi-Fi para rede aberta · Em Token OTA para modo público",
+                       RGB(152, 166, 184));
+}
+
 static void draw_diag_view(uint32_t *dst, const app_t *st) {
-    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS 0.3", RGB(236, 244, 252));
+    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS 0.4", RGB(236, 244, 252));
     fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
     fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
     fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
@@ -1894,15 +2519,22 @@ static void draw_diag_view(uint32_t *dst, const app_t *st) {
     char th_l[64];
     snprintf(th_l, sizeof(th_l), "%.1f°C · 60.01 Hz · 1600×1440 (270°)", (double)st->temp_mc / 1000.0);
     draw_kv_card(dst, 76, 954, 680, "TÉRMICA SOC (thermal_zone0)", th_l, RGB(110, 247, 178));
-    char ra_ln[64], ll_ln[128];
+    char ra_ln[128], ll_ln[128], wf_ln[128];
     snprintf(ra_ln, sizeof(ra_ln), "RETROARCH (/stock): %s", st->ra_stock_status[0] ? st->ra_stock_status : "?");
+    if (strcmp(st->wifi_state, "CONNECTED") == 0) {
+        snprintf(wf_ln, sizeof(wf_ln), "WI-FI: %.36s · %s (%d dBm)", st->wifi_ssid, st->wifi_ip, st->wifi_signal);
+    } else {
+        snprintf(wf_ln, sizeof(wf_ln), "WI-FI: %s", st->wifi_state[0] ? st->wifi_state : "OFF");
+    }
     snprintf(ll_ln, sizeof(ll_ln), "Último jogo: %s", st->last_launch[0] ? st->last_launch : "Nenhum jogo aberto");
-    draw_utf8_ellipsis(dst, &UF_SM, 84, 1068, 664, ra_ln,
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1062, 664, ra_ln,
                        (strcmp(st->ra_stock_status, "OK") == 0) ? RGB(110, 247, 178) : RGB(244, 114, 182));
-    draw_utf8_ellipsis(dst, &UF_SM, 84, 1102, 664, ll_ln, RGB(224, 232, 242));
-    draw_utf8_ellipsis(dst, &UF_SM, 84, 1142, 664, "Logs: /data/ultraos-launch.log · /run/ultraos-audio.log", RGB(152, 166, 184));
-    draw_utf8(dst, &UF_SM, 84, 1176, "Log boot: /run/ultraos-boot.log", RGB(152, 166, 184));
-    draw_utf8(dst, &UF_SM, 84, 1220, "Tire o microSD p/ voltar ao ROCKNIX stock.", RGB(110, 247, 178));
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1094, 664, wf_ln,
+                       (strcmp(st->wifi_state, "CONNECTED") == 0) ? RGB(74, 222, 222) : RGB(255, 159, 67));
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1126, 664, ll_ln, RGB(224, 232, 242));
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1164, 664, "Logs: /data/ultraos-launch.log · /data/ultraos-ota.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1196, "Wi-Fi log: /run/ultraos-wifi.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1232, "Tire o microSD p/ voltar ao ROCKNIX stock.", RGB(110, 247, 178));
 
     draw_bevel_panel(dst, 816, 264, 736, 1020, 18, RGB(18, 22, 28), 232);
     draw_utf8(dst, &UF_MD, 850, 294, "TESTADOR EVDEV + ANALÓGICO TMR", RGB(255, 159, 67));
@@ -1989,6 +2621,12 @@ static void render_frame(const app_t *st, double t, float peak) {
 
     if (st->view == VIEW_DIAG) {
         draw_diag_view(g_canvas, st);
+    } else if (st->view == VIEW_WIFI) {
+        draw_wifi_view(g_canvas, st);
+    } else if (st->view == VIEW_OTA) {
+        draw_ota_view(g_canvas, st);
+    } else if (st->view == VIEW_OSK) {
+        draw_osk_view(g_canvas, st);
     } else {
         draw_xmb_bar(g_canvas, st);
         draw_xmb_content(g_canvas, st);
@@ -2021,6 +2659,22 @@ static void render_frame(const app_t *st, double t, float peak) {
         draw_key_hint(g_canvas, &hx, hy, "MENU+VOL", "BRILHO");
         draw_key_hint(g_canvas, &hx, hy, "SEL+STA", "REBOOT");
         draw_key_hint(g_canvas, &hx, hy, "PWR 2S", "DESLIGAR");
+    } else if (st->view == VIEW_WIFI) {
+        draw_key_hint(g_canvas, &hx, hy, "A", "SELECIONAR");
+        draw_key_hint(g_canvas, &hx, hy, "Y", "BUSCAR");
+        draw_key_hint(g_canvas, &hx, hy, "X", "ESQUECER");
+        draw_key_hint(g_canvas, &hx, hy, "B", "VOLTAR");
+    } else if (st->view == VIEW_OTA) {
+        draw_key_hint(g_canvas, &hx, hy, "A", "EXECUTAR");
+        draw_key_hint(g_canvas, &hx, hy, "B", "VOLTAR");
+        draw_key_hint(g_canvas, &hx, hy, "HOME", "MENU");
+    } else if (st->view == VIEW_OSK) {
+        draw_key_hint(g_canvas, &hx, hy, "A", "TECLA");
+        draw_key_hint(g_canvas, &hx, hy, "X", "APAGAR");
+        draw_key_hint(g_canvas, &hx, hy, "Y", "PÁGINA");
+        draw_key_hint(g_canvas, &hx, hy, "SEL", "OCULTAR");
+        draw_key_hint(g_canvas, &hx, hy, "STA", "OK");
+        draw_key_hint(g_canvas, &hx, hy, "B", "CANCELAR");
     } else if (st->view == VIEW_QUICK) {
         draw_key_hint(g_canvas, &hx, hy, "A", "APLICAR");
         draw_key_hint(g_canvas, &hx, hy, "←/→", "AJUSTAR");
@@ -2036,7 +2690,7 @@ static void render_frame(const app_t *st, double t, float peak) {
         draw_key_hint(g_canvas, &hx, hy, "HOME", "MENU");
     } else {
         draw_key_hint(g_canvas, &hx, hy, "A", "ABRIR");
-        draw_key_hint(g_canvas, &hx, hy, "←/→", (st->cat == CAT_SISTEMA) ? "AJUSTAR" : "CATEGORIA");
+        draw_key_hint(g_canvas, &hx, hy, "←/→", (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] >= 2 && st->sel[CAT_SISTEMA] <= 6) ? "AJUSTAR" : "CATEGORIA");
         draw_key_hint(g_canvas, &hx, hy, "L/R", "CATEGORIA");
         draw_key_hint(g_canvas, &hx, hy, "HOME", "MENU RÁPIDO");
     }
@@ -2268,11 +2922,11 @@ static int current_list_count(const app_t *st) {
 }
 
 static void adjust_sys_item(app_t *st, int idx, int dir) {
-    if (idx == 0) {
+    if (idx == 2) {
         adjust_bri(st, dir * 10);
-    } else if (idx == 1) {
+    } else if (idx == 3) {
         adjust_vol(st, dir * 5);
-    } else if (idx == 2) {
+    } else if (idx == 4) {
         st->cfg.sfx_mode = (st->cfg.sfx_mode + dir + 3) % 3;
         st->cfg_dirty = 1;
         ultraos_audio_set_sfx_mode(st->cfg.sfx_mode);
@@ -2280,14 +2934,14 @@ static void adjust_sys_item(app_t *st, int idx, int dir) {
         char msg[48];
         snprintf(msg, sizeof(msg), "SFX PS5: %s", sfx_mode_label(st->cfg.sfx_mode));
         show_toast(st, msg, 1.4);
-    } else if (idx == 3) {
+    } else if (idx == 5) {
         st->cfg.wave_mode = (st->cfg.wave_mode + dir + 4) % 4;
         st->cfg_dirty = 1;
         ultraos_audio_play(SFX_ITEM_MOVE);
         char msg[48];
         snprintf(msg, sizeof(msg), "Ondas PSP: %s", wave_mode_label(st->cfg.wave_mode));
         show_toast(st, msg, 1.4);
-    } else if (idx == 4) {
+    } else if (idx == 6) {
         st->cfg.perf_mode = (st->cfg.perf_mode + dir + 3) % 3;
         st->cfg_dirty = 1;
         apply_perf_mode(st->cfg.perf_mode, st->offline_mock);
@@ -2311,9 +2965,9 @@ static void switch_category(app_t *st, int delta) {
 }
 
 static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, int *do_poweroff, int *do_sleep) {
-    /* Botao HOME abre/fecha Menu Rapido */
+    /* Botao HOME abre/fecha Menu Rapido (desativado no teclado virtual) */
     int home_edge = st->buttons[B_HOME] && !st->prev_buttons[B_HOME];
-    if (home_edge) {
+    if (home_edge && st->view != VIEW_OSK) {
         if (st->view == VIEW_QUICK) {
             st->view = st->prev_view;
             ultraos_audio_play(SFX_BACK);
@@ -2374,6 +3028,8 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
     int y_edge = st->buttons[B_Y] && !st->prev_buttons[B_Y];
     int l_edge = st->buttons[B_L1] && !st->prev_buttons[B_L1];
     int r_edge = st->buttons[B_R1] && !st->prev_buttons[B_R1];
+    int sel_edge = st->buttons[B_SEL] && !st->prev_buttons[B_SEL];
+    int sta_edge = st->buttons[B_STA] && !st->prev_buttons[B_STA];
 
     if (st->view == VIEW_QUICK) {
         if (b_edge) {
@@ -2387,12 +3043,216 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             ultraos_audio_play(SFX_ITEM_MOVE);
         } else if (fired[2] || fired[3]) {
             int dir = fired[3] ? 1 : -1;
-            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel, dir);
+            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel + 2, dir);
         } else if (a_edge) {
-            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel, 1);
+            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel + 2, 1);
             else if (st->quick_sel == 4) { st->view = st->prev_view; *do_sleep = 1; }
             else if (st->quick_sel == 5) *do_reboot = 1;
             else if (st->quick_sel == 6) *do_poweroff = 1;
+        }
+        return;
+    }
+
+    if (st->view == VIEW_OSK) {
+        int confirm = 0;
+        if (b_edge) {
+            st->view = st->osk_return_view;
+            ultraos_audio_play(SFX_BACK);
+            return;
+        }
+        if (fired[0]) { /* UP */
+            if (st->osk_row == 4) {
+                st->osk_row = 3;
+                st->osk_col = (st->osk_col * 3) + 1;
+                if (st->osk_col > 11) st->osk_col = 11;
+            } else if (st->osk_row == 0) {
+                st->osk_row = 4;
+                st->osk_col = st->osk_col / 3;
+                if (st->osk_col > 3) st->osk_col = 3;
+            } else {
+                st->osk_row--;
+            }
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[1]) { /* DN */
+            if (st->osk_row == 3) {
+                st->osk_row = 4;
+                st->osk_col = st->osk_col / 3;
+                if (st->osk_col > 3) st->osk_col = 3;
+            } else if (st->osk_row == 4) {
+                st->osk_row = 0;
+                st->osk_col = (st->osk_col * 3) + 1;
+                if (st->osk_col > 11) st->osk_col = 11;
+            } else {
+                st->osk_row++;
+            }
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[2]) { /* LT */
+            int cols = (st->osk_row == 4) ? 4 : 12;
+            st->osk_col = (st->osk_col + cols - 1) % cols;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[3]) { /* RT */
+            int cols = (st->osk_row == 4) ? 4 : 12;
+            st->osk_col = (st->osk_col + 1) % cols;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (y_edge || r_edge) {
+            st->osk_page = (st->osk_page + 1) % 3;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (l_edge) {
+            st->osk_page = (st->osk_page + 2) % 3;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (sel_edge) {
+            st->osk_mask ^= 1;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (x_edge) {
+            size_t len = strlen(st->osk_buf);
+            if (len > 0) st->osk_buf[len - 1] = '\0';
+            ultraos_audio_play(SFX_BACK);
+        } else if (sta_edge) {
+            confirm = 1;
+        } else if (a_edge) {
+            if (st->osk_row == 4) {
+                if (st->osk_col == 0) {
+                    size_t len = strlen(st->osk_buf);
+                    if (len < sizeof(st->osk_buf) - 1) {
+                        st->osk_buf[len] = ' ';
+                        st->osk_buf[len + 1] = '\0';
+                    }
+                    ultraos_audio_play(SFX_ITEM_MOVE);
+                } else if (st->osk_col == 1) {
+                    size_t len = strlen(st->osk_buf);
+                    if (len > 0) st->osk_buf[len - 1] = '\0';
+                    ultraos_audio_play(SFX_BACK);
+                } else if (st->osk_col == 2) {
+                    st->osk_page = (st->osk_page + 1) % 3;
+                    ultraos_audio_play(SFX_ITEM_MOVE);
+                } else {
+                    confirm = 1;
+                }
+            } else {
+                char ch = OSK_PAGES[st->osk_page][st->osk_row][st->osk_col];
+                size_t len = strlen(st->osk_buf);
+                if (len < sizeof(st->osk_buf) - 1) {
+                    st->osk_buf[len] = ch;
+                    st->osk_buf[len + 1] = '\0';
+                }
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        }
+
+        if (confirm) {
+            ultraos_audio_play(SFX_CONFIRM);
+            if (st->osk_purpose == OSK_WIFI_SSID) {
+                if (st->osk_buf[0]) {
+                    copy_str(st->osk_pending_ssid, sizeof(st->osk_pending_ssid), st->osk_buf);
+                    char title[96];
+                    snprintf(title, sizeof(title), "Senha Wi-Fi — %.48s", st->osk_pending_ssid);
+                    open_osk(st, OSK_WIFI_PASS, st->osk_return_view, title, "", 1);
+                } else {
+                    show_toast(st, "SSID vazio — conexão cancelada", 1.8);
+                    st->view = st->osk_return_view;
+                }
+            } else if (st->osk_purpose == OSK_WIFI_PASS) {
+                char ssid[64], pass[128];
+                copy_str(ssid, sizeof(ssid), st->osk_pending_ssid);
+                copy_str(pass, sizeof(pass), st->osk_buf);
+                st->view = st->osk_return_view;
+                if (ssid[0]) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "Conectando em %.40s...", ssid);
+                    show_toast(st, msg, 2.5);
+                    start_bg_task(st, BG_WIFI_CONN, "/usr/bin/ultraos-wifi", "connect", ssid, pass);
+                }
+            } else if (st->osk_purpose == OSK_OTA_TOKEN) {
+                save_ota_token(st, st->osk_buf);
+                refresh_ota_status(st);
+                st->view = st->osk_return_view;
+            } else {
+                st->view = st->osk_return_view;
+            }
+        }
+        return;
+    }
+
+    if (st->view == VIEW_WIFI) {
+        int total = 3 + st->wifi_ap_count;
+        clamp_list(&st->wifi_sel, &st->wifi_scroll, total, 9);
+        if (b_edge) {
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        } else if (fired[0]) {
+            st->wifi_sel--;
+            clamp_list(&st->wifi_sel, &st->wifi_scroll, total, 9);
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[1]) {
+            st->wifi_sel++;
+            clamp_list(&st->wifi_sel, &st->wifi_scroll, total, 9);
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (y_edge) {
+            ultraos_audio_play(SFX_CONFIRM);
+            show_toast(st, "Buscando redes próximas...", 2.0);
+            start_bg_task(st, BG_WIFI_SCAN, "/usr/bin/ultraos-wifi", "scan", NULL, NULL);
+        } else if (x_edge) {
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, "Esquecendo rede salva...", 1.8);
+            start_bg_task(st, BG_WIFI_TOGGLE, "/usr/bin/ultraos-wifi", "forget", NULL, NULL);
+        } else if (a_edge) {
+            ultraos_audio_play(SFX_CONFIRM);
+            if (st->wifi_sel == 0) {
+                int is_off = (strcmp(st->wifi_state, "OFF") == 0);
+                show_toast(st, is_off ? "Ativando Wi-Fi..." : "Desativando Wi-Fi...", 1.8);
+                start_bg_task(st, BG_WIFI_TOGGLE, "/usr/bin/ultraos-wifi", is_off ? "on" : "off", NULL, NULL);
+            } else if (st->wifi_sel == 1) {
+                show_toast(st, "Buscando redes próximas...", 2.0);
+                start_bg_task(st, BG_WIFI_SCAN, "/usr/bin/ultraos-wifi", "scan", NULL, NULL);
+            } else if (st->wifi_sel == 2) {
+                open_osk(st, OSK_WIFI_SSID, VIEW_WIFI, "Nome da Rede Wi-Fi (SSID)", "", 0);
+            } else if (st->wifi_sel - 3 < st->wifi_ap_count) {
+                const wifi_ap_t *ap = &st->wifi_aps[st->wifi_sel - 3];
+                if (ap->secured) {
+                    copy_str(st->osk_pending_ssid, sizeof(st->osk_pending_ssid), ap->ssid);
+                    char title[96];
+                    snprintf(title, sizeof(title), "Senha Wi-Fi — %.48s", ap->ssid);
+                    open_osk(st, OSK_WIFI_PASS, VIEW_WIFI, title, "", 1);
+                } else {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "Conectando em %.40s...", ap->ssid);
+                    show_toast(st, msg, 2.5);
+                    start_bg_task(st, BG_WIFI_CONN, "/usr/bin/ultraos-wifi", "connect", ap->ssid, "");
+                }
+            }
+        }
+        return;
+    }
+
+    if (st->view == VIEW_OTA) {
+        if (b_edge) {
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        } else if (fired[0]) {
+            st->ota_sel = (st->ota_sel + 5) % 6;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (fired[1]) {
+            st->ota_sel = (st->ota_sel + 1) % 6;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        } else if (a_edge) {
+            ultraos_audio_play(SFX_CONFIRM);
+            if (st->ota_sel == 0) {
+                show_toast(st, "Verificando releases no GitHub...", 2.0);
+                start_bg_task(st, BG_OTA_CHECK, "/usr/bin/ultraos-ota", "check", NULL, NULL);
+            } else if (st->ota_sel == 1) {
+                show_toast(st, "Iniciando download e validação OTA...", 2.4);
+                start_bg_task(st, BG_OTA_INSTALL, "/usr/bin/ultraos-ota", "install", NULL, NULL);
+            } else if (st->ota_sel == 2) {
+                show_toast(st, "Validando /ultraos-update.zip no SD...", 2.4);
+                start_bg_task(st, BG_OTA_LOCAL, "/usr/bin/ultraos-ota", "install-local", NULL, NULL);
+            } else if (st->ota_sel == 3) {
+                open_osk(st, OSK_OTA_TOKEN, VIEW_OTA, "Token GitHub (OTA privado)", "", 1);
+            } else if (st->ota_sel == 4) {
+                show_toast(st, "Restaurando backup anterior...", 2.4);
+                start_bg_task(st, BG_OTA_ROLLBACK, "/usr/bin/ultraos-ota", "rollback", NULL, NULL);
+            } else if (st->ota_sel == 5) {
+                *do_reboot = 1;
+            }
         }
         return;
     }
@@ -2481,7 +3341,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         ultraos_audio_play(SFX_ITEM_MOVE);
     } else if (fired[2] || fired[3]) {
         int dir = fired[3] ? 1 : -1;
-        if (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] <= 4) {
+        if (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] >= 2 && st->sel[CAT_SISTEMA] <= 6) {
             adjust_sys_item(st, st->sel[CAT_SISTEMA], dir);
         } else if (st->cat == CAT_CONQUISTAS && st->sel[CAT_CONQUISTAS] == 0) {
             st->cfg.ra_mode ^= 1;
@@ -2506,14 +3366,14 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             open_platform_roms(st, st->sel[CAT_JOGOS], 1);
         } else if (st->cat == CAT_PORTS) {
             ultraos_audio_play(SFX_CONFIRM);
-            show_toast(st, "PortMaster chega na base 0.4", 1.8);
+            show_toast(st, "PortMaster chega na base 0.5", 1.8);
         } else if (st->cat == CAT_MUSICA) {
             if (st->sel[CAT_MUSICA] == 0) {
                 ultraos_audio_play_demo();
                 show_toast(st, "Tocando demo PS5 no DAC ES9018K2M", 2.0);
             } else {
                 ultraos_audio_play(SFX_CONFIRM);
-                show_toast(st, "Player FLAC/DSD bit-perfect na 0.4", 2.0);
+                show_toast(st, "Player FLAC/DSD bit-perfect na 0.5", 2.0);
             }
         } else if (st->cat == CAT_CONQUISTAS) {
             if (st->sel[CAT_CONQUISTAS] == 0) {
@@ -2522,23 +3382,32 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 ultraos_audio_play(SFX_CONFIRM);
             } else {
                 ultraos_audio_play(SFX_ITEM_MOVE);
-                show_toast(st, "Wi-Fi + RetroAchievements em 0.4", 1.8);
+                show_toast(st, "RetroAchievements online na 0.5", 1.8);
             }
         } else if (st->cat == CAT_SISTEMA) {
             int s = st->sel[CAT_SISTEMA];
-            if (s <= 4) {
+            if (s == 0) {
+                ultraos_audio_play(SFX_CONFIRM);
+                refresh_wifi_status(st);
+                refresh_wifi_scan(st);
+                st->view = VIEW_WIFI;
+            } else if (s == 1) {
+                ultraos_audio_play(SFX_CONFIRM);
+                refresh_ota_status(st);
+                st->view = VIEW_OTA;
+            } else if (s >= 2 && s <= 6) {
                 adjust_sys_item(st, s, 1);
-            } else if (s == 5) {
+            } else if (s == 7) {
                 ultraos_audio_play_demo();
                 show_toast(st, "Demo PS5 SFX enviada ao DAC", 2.0);
-            } else if (s == 6) {
+            } else if (s == 8) {
                 ultraos_audio_play(SFX_CONFIRM);
                 st->view = VIEW_DIAG;
-            } else if (s == 7) {
-                *do_sleep = 1;
-            } else if (s == 8) {
-                *do_reboot = 1;
             } else if (s == 9) {
+                *do_sleep = 1;
+            } else if (s == 10) {
+                *do_reboot = 1;
+            } else if (s == 11) {
                 *do_poweroff = 1;
             }
         }
@@ -2874,15 +3743,52 @@ int main(int argc, char **argv) {
     if (argc >= 3 && (strcmp(argv[1], "--test-render") == 0 ||
                       strcmp(argv[1], "--test-render-sys") == 0 ||
                       strcmp(argv[1], "--test-render-roms") == 0 ||
-                      strcmp(argv[1], "--test-render-diag") == 0)) {
+                      strcmp(argv[1], "--test-render-diag") == 0 ||
+                      strcmp(argv[1], "--test-render-wifi") == 0 ||
+                      strcmp(argv[1], "--test-render-ota") == 0 ||
+                      strcmp(argv[1], "--test-render-osk") == 0)) {
         st.offline_mock = 1;
         load_config(&st);
         ultraos_audio_init(1);
         scan_all_media(&st);
         refresh_telemetry(&st);
+        /* Estado Wi-Fi simulado coerente para preview */
+        copy_str(st.wifi_state, sizeof(st.wifi_state), "CONNECTED");
+        copy_str(st.wifi_ssid, sizeof(st.wifi_ssid), "Casa_5G");
+        copy_str(st.wifi_ip, sizeof(st.wifi_ip), "192.168.0.42");
+        copy_str(st.wifi_msg, sizeof(st.wifi_msg), "Conectado via bcmdhd RO");
+        st.wifi_signal = -48;
+        st.wifi_bars = 4;
+
         if (strcmp(argv[1], "--test-render-sys") == 0) {
             st.cat = CAT_SISTEMA;
-            st.sel[CAT_SISTEMA] = 1; /* Volume DAC */
+            st.sel[CAT_SISTEMA] = 0; /* Wi-Fi */
+        } else if (strcmp(argv[1], "--test-render-wifi") == 0) {
+            st.cat = CAT_SISTEMA;
+            st.view = VIEW_WIFI;
+            st.wifi_ap_count = 4;
+            st.wifi_aps[0] = (wifi_ap_t){ 4, -48, 1, "Casa_5G" };
+            st.wifi_aps[1] = (wifi_ap_t){ 3, -62, 1, "Sala_2.4G" };
+            st.wifi_aps[2] = (wifi_ap_t){ 2, -74, 0, "Visitantes" };
+            st.wifi_aps[3] = (wifi_ap_t){ 1, -83, 1, "Vizinho_Fibra" };
+            st.wifi_sel = 3;
+        } else if (strcmp(argv[1], "--test-render-ota") == 0) {
+            st.cat = CAT_SISTEMA;
+            st.view = VIEW_OTA;
+            copy_str(st.ota_state, sizeof(st.ota_state), "AVAILABLE");
+            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.5");
+            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.5-sd-p1.zip");
+            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.5");
+            st.ota_size = 2245120L;
+            st.ota_progress = 64;
+            st.ota_has_backup = 1;
+            st.ota_has_token = 1;
+            st.ota_sel = 1;
+        } else if (strcmp(argv[1], "--test-render-osk") == 0) {
+            st.cat = CAT_SISTEMA;
+            open_osk(&st, OSK_WIFI_PASS, VIEW_WIFI, "Senha Wi-Fi — Casa_5G", "UltraOS_2026!", 0);
+            st.osk_row = 4;
+            st.osk_col = 3;
         } else if (strcmp(argv[1], "--test-render-roms") == 0) {
             st.cat = CAT_JOGOS;
             st.sel[CAT_JOGOS] = 3; /* PlayStation (com core trocavel) */
@@ -2966,6 +3872,7 @@ int main(int argc, char **argv) {
     double t0 = now_sec();
     double last_t = t0;
     double last_tel = t0;
+    double last_ota_poll = t0;
     int do_reboot = 0, do_poweroff = 0;
 
     while (g_running) {
@@ -2973,6 +3880,12 @@ int main(int argc, char **argv) {
         double dt = cur - last_t;
         if (dt < 0.0 || dt > 0.25) dt = 0.033;
         last_t = cur;
+
+        poll_bg_task(&st);
+        if ((st.bg_kind == BG_OTA_INSTALL || st.bg_kind == BG_OTA_LOCAL) && cur - last_ota_poll >= 0.4) {
+            refresh_ota_status(&st);
+            last_ota_poll = cur;
+        }
 
         memcpy(st.prev_buttons, st.buttons, sizeof(st.buttons));
 
@@ -3000,6 +3913,7 @@ int main(int argc, char **argv) {
         }
 
         int do_sleep = 0;
+        int ota_busy = (st.bg_kind == BG_OTA_INSTALL || st.bg_kind == BG_OTA_LOCAL);
         if (cur >= st.pwr_cooldown_until) {
             if (st.buttons[B_PWR]) {
                 if (!st.pwr_down_seen) {
@@ -3007,12 +3921,12 @@ int main(int argc, char **argv) {
                     st.pwr_press_time = cur;
                 }
                 st.hold_pwr = cur - st.pwr_press_time;
-                if (st.hold_pwr >= 2.0) { do_poweroff = 1; break; }
+                if (st.hold_pwr >= 2.0 && !ota_busy) { do_poweroff = 1; break; }
             } else if (st.pwr_down_seen) {
                 double held = cur - st.pwr_press_time;
                 st.pwr_down_seen = 0;
                 st.hold_pwr = 0.0;
-                if (held > 0.02 && held < 0.9 && st.view != VIEW_DIAG) {
+                if (held > 0.02 && held < 0.9 && st.view != VIEW_DIAG && !ota_busy) {
                     do_sleep = 1;
                 }
             }

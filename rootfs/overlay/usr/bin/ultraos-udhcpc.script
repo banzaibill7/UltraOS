@@ -1,0 +1,57 @@
+#!/bin/sh
+# UltraOS 0.4 - Callback DHCP do BusyBox udhcpc
+
+[ -n "$1" ] || exit 1
+
+RESOLV_CONF="/run/resolv.conf"
+IP_FILE="/run/ultraos-wifi.ip"
+
+case "$1" in
+	deconfig)
+		ifconfig "$interface" 0.0.0.0 2>/dev/null || true
+		rm -f "$IP_FILE"
+		;;
+	bound|renew)
+		if [ -n "$subnet" ] && [ -n "$broadcast" ]; then
+			ifconfig "$interface" "$ip" netmask "$subnet" broadcast "$broadcast" 2>/dev/null || true
+		elif [ -n "$subnet" ]; then
+			ifconfig "$interface" "$ip" netmask "$subnet" 2>/dev/null || true
+		else
+			ifconfig "$interface" "$ip" 2>/dev/null || true
+		fi
+
+		if [ -n "$router" ]; then
+			while route del default gw 0.0.0.0 dev "$interface" 2>/dev/null; do
+				:
+			done
+			for r in $router; do
+				route add default gw "$r" dev "$interface" 2>/dev/null && break
+			done
+		fi
+
+		{
+			[ -n "$domain" ] && printf 'search %s\n' "$domain"
+			if [ -n "$dns" ]; then
+				for d in $dns; do
+					printf 'nameserver %s\n' "$d"
+				done
+			else
+				printf 'nameserver 1.1.1.1\n'
+				printf 'nameserver 8.8.8.8\n'
+			fi
+		} > "${RESOLV_CONF}.tmp"
+		mv -f "${RESOLV_CONF}.tmp" "$RESOLV_CONF"
+
+		printf '%s\n' "$ip" > "${IP_FILE}.tmp"
+		mv -f "${IP_FILE}.tmp" "$IP_FILE"
+
+		# Sincroniza relogio para validacao TLS em HTTPS/OTA
+		ntpd -q -n -p pool.ntp.org >/dev/null 2>&1 &
+
+		if [ -x /usr/bin/ultraos-wifi ]; then
+			/usr/bin/ultraos-wifi status >/dev/null 2>&1 &
+		fi
+		;;
+esac
+
+exit 0

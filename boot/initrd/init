@@ -49,8 +49,47 @@ done
 $bb mount -t vfat -o ro,noatime "/dev/${disk}p1" /sdboot || fallback "falha ao montar /dev/${disk}p1 RO"
 
 ROOTFS="/sdboot/ultraos/rootfs.squashfs"
+ROOTFS_NEW="/sdboot/ultraos/rootfs.squashfs.new"
+ROOTFS_BAK="/sdboot/ultraos/backup/rootfs.squashfs.prev"
+
+# Promocao atomica de OTA pendente (antes do loop mount)
+if [ -f "$ROOTFS_NEW" ]; then
+	log "aplicando atualizacao OTA pendente ($ROOTFS_NEW)"
+	if $bb mount -o remount,rw,noatime /sdboot 2>/dev/null; then
+		$bb mkdir -p /sdboot/ultraos/backup 2>/dev/null || true
+		if [ -f "$ROOTFS" ]; then
+			$bb rm -f "$ROOTFS_BAK" 2>/dev/null || true
+			$bb mv "$ROOTFS" "$ROOTFS_BAK" 2>/dev/null || true
+		fi
+		if $bb mv "$ROOTFS_NEW" "$ROOTFS"; then
+			$bb rm -f /sdboot/ultraos/.ota-pending 2>/dev/null || true
+			$bb sync
+			log "OTA aplicada com sucesso; backup em $ROOTFS_BAK"
+		else
+			log "erro ao promover $ROOTFS_NEW; restaurando backup"
+			[ -f "$ROOTFS_BAK" ] && $bb mv "$ROOTFS_BAK" "$ROOTFS" 2>/dev/null || true
+			$bb sync
+		fi
+		$bb mount -o remount,ro /sdboot 2>/dev/null || true
+	else
+		log "aviso: falha ao remontar /sdboot RW para aplicar OTA"
+	fi
+fi
+
+if [ ! -f "$ROOTFS" ] && [ -f "$ROOTFS_BAK" ]; then
+	log "rootfs ausente; tentando backup $ROOTFS_BAK"
+	ROOTFS="$ROOTFS_BAK"
+fi
 [ -f "$ROOTFS" ] || fallback "arquivo $ROOTFS ausente"
-$bb mount -t squashfs -o ro,loop "$ROOTFS" /newroot || fallback "falha ao montar $ROOTFS"
+
+if ! $bb mount -t squashfs -o ro,loop "$ROOTFS" /newroot; then
+	if [ "$ROOTFS" != "$ROOTFS_BAK" ] && [ -f "$ROOTFS_BAK" ]; then
+		log "falha ao montar $ROOTFS; tentando rollback automatico para $ROOTFS_BAK"
+		$bb mount -t squashfs -o ro,loop "$ROOTFS_BAK" /newroot || fallback "falha ao montar $ROOTFS e backup"
+	else
+		fallback "falha ao montar $ROOTFS"
+	fi
+fi
 
 # Monta /dev/mmcblk0p1 e SYSTEM do stock SOMENTE-LEITURA em /newroot/stock
 if [ -b /dev/mmcblk0p1 ]; then

@@ -1,0 +1,399 @@
+#!/bin/sh
+# UltraOS 0.4 - Gerenciador Wi-Fi nativo (bcmdhd RO + wpa_supplicant + iw + udhcpc)
+#
+# Subcomandos: boot | on | off | scan | connect <ssid> [pass] | forget | status
+
+export LD_LIBRARY_PATH="/stock/usr/lib"
+
+WIFI_DIR="/data/wifi"
+WPA_CONF="$WIFI_DIR/wpa_supplicant.conf"
+ENABLED_FILE="$WIFI_DIR/enabled"
+LAST_SSID_FILE="$WIFI_DIR/last_ssid"
+
+STATUS_FILE="/run/ultraos-wifi.status"
+SCAN_FILE="/run/ultraos-wifi.scan"
+IP_FILE="/run/ultraos-wifi.ip"
+LOG_FILE="/run/ultraos-wifi.log"
+
+WPA_BIN="/stock/usr/bin/wpa_supplicant"
+IW_BIN="/stock/usr/sbin/iw"
+UDHCPC_SCRIPT="/usr/bin/ultraos-udhcpc.script"
+
+mkdir -p "$WIFI_DIR" /run/wpa_supplicant 2>/dev/null || true
+
+write_status() {
+	st="$1"
+	ssid="$2"
+	ip="$3"
+	sig="$4"
+	bars="$5"
+	msg="$6"
+	{
+		printf 'STATE=%s\n' "$st"
+		printf 'SSID=%s\n' "$ssid"
+		printf 'IP=%s\n' "$ip"
+		printf 'SIGNAL=%s\n' "$sig"
+		printf 'BARS=%s\n' "$bars"
+		printf 'MSG=%s\n' "$msg"
+	} > "${STATUS_FILE}.tmp"
+	mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE"
+}
+
+dbm_to_bars() {
+	val="$1"
+	case "$val" in
+		''|*[!0-9-]*) printf '0'; return ;;
+	esac
+	if [ "$val" -ge -55 ]; then
+		printf '4'
+	elif [ "$val" -ge -67 ]; then
+		printf '3'
+	elif [ "$val" -ge -78 ]; then
+		printf '2'
+	else
+		printf '1'
+	fi
+}
+
+escape_wpa() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+read_line() {
+	[ -r "$1" ] && head -n 1 "$1" | tr -d '\r\n'
+}
+
+load_driver() {
+	for rf in /sys/class/rfkill/rfkill*/soft; do
+		if [ -w "$rf" ]; then
+			echo 0 > "$rf" 2>/dev/null || true
+		fi
+	done
+
+	if [ ! -d /lib/firmware ] && [ -w /sys/module/firmware_class/parameters/path ]; then
+		printf '/stock/usr/lib/firmware' > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+	fi
+
+	if [ ! -e /sys/class/net/wlan0 ]; then
+		KO="/stock/usr/lib/kernel-overlays/base/lib/modules/6.1.118/kernel/drivers/net/wireless/rockchip_wlan/rkwifi/bcmdhd/bcmdhd.ko"
+		if [ ! -f "$KO" ]; then
+			KO="$(find /stock/usr/lib/kernel-overlays -name bcmdhd.ko 2>/dev/null | head -n 1)"
+		fi
+		if [ -z "$KO" ] || [ ! -f "$KO" ]; then
+			printf 'bcmdhd.ko ausente em /stock\n' >> "$LOG_FILE"
+			return 1
+		fi
+		insmod "$KO" >> "$LOG_FILE" 2>&1 || return 1
+		i=0
+		while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 50 ]; do
+			usleep 100000 2>/dev/null || sleep 1
+			i=$((i + 1))
+		done
+		[ -e /sys/class/net/wlan0 ] || return 1
+	fi
+	ifconfig wlan0 up 2>/dev/null || true
+	return 0
+}
+
+stop_client() {
+	killall wpa_supplicant udhcpc 2>/dev/null || true
+	rm -f "$IP_FILE" /run/wpa_supplicant.pid /run/udhcpc.pid
+}
+
+start_client() {
+	[ -f "$WPA_CONF" ] || return 1
+	[ -x "$WPA_BIN" ] || return 1
+	stop_client
+	usleep 250000 2>/dev/null || sleep 1
+	mkdir -p /run/wpa_supplicant 2>/dev/null || true
+	rm -f /run/wpa_supplicant/wlan0 2>/dev/null || true
+	ifconfig wlan0 up 2>/dev/null || true
+	"$WPA_BIN" -B -i wlan0 -D nl80211,wext -c "$WPA_CONF" \
+		-P /run/wpa_supplicant.pid -f "$LOG_FILE" >> "$LOG_FILE" 2>&1 || return 1
+	udhcpc -i wlan0 -b -R -x hostname:ultraos -p /run/udhcpc.pid -s "$UDHCPC_SCRIPT" >> "$LOG_FILE" 2>&1 || true
+	return 0
+}
+
+import_sd_wifi_txt() {
+	[ -f "$WPA_CONF" ] && return 0
+	[ -r /mnt/sd/wifi.txt ] || return 0
+	sd_ssid="$(grep '^SSID=' /mnt/sd/wifi.txt | head -n 1 | cut -d= -f2- | tr -d '\r')"
+	sd_pass="$(grep '^PASS=' /mnt/sd/wifi.txt | head -n 1 | cut -d= -f2- | tr -d '\r')"
+	[ -n "$sd_ssid" ] || return 0
+	es="$(escape_wpa "$sd_ssid")"
+	{
+		printf 'ctrl_interface=/run/wpa_supplicant\n'
+		printf 'update_config=0\n'
+		printf 'country=BR\n\n'
+		printf 'network={\n'
+		printf '\tssid="%s"\n' "$es"
+		printf '\tscan_ssid=1\n'
+		if [ -n "$sd_pass" ]; then
+			ep="$(escape_wpa "$sd_pass")"
+			printf '\tpsk="%s"\n' "$ep"
+		else
+			printf '\tkey_mgmt=NONE\n'
+		fi
+		printf '}\n'
+	} > "$WPA_CONF"
+	chmod 0600 "$WPA_CONF" 2>/dev/null || true
+	printf '%s\n' "$sd_ssid" > "$LAST_SSID_FILE"
+	printf '1\n' > "$ENABLED_FILE"
+	sync
+}
+
+do_status() {
+	enabled="$(read_line "$ENABLED_FILE")"
+	[ -z "$enabled" ] && enabled="1"
+	last_ssid="$(read_line "$LAST_SSID_FILE")"
+
+	if [ "$enabled" = "0" ]; then
+		write_status "OFF" "" "" "" "0" "Wi-Fi desativado"
+		return 0
+	fi
+	if [ ! -e /sys/class/net/wlan0 ]; then
+		write_status "DISCONNECTED" "" "" "" "0" "Driver wlan0 não carregado"
+		return 0
+	fi
+
+	ssid=""
+	sig=""
+	if [ -x "$IW_BIN" ]; then
+		link_out="$("$IW_BIN" dev wlan0 link 2>/dev/null || true)"
+		case "$link_out" in
+			*"Connected to"*)
+				ssid="$(printf '%s\n' "$link_out" | awk '/^[[:space:]]*SSID:/ {sub(/^[[:space:]]*SSID:[[:space:]]*/, ""); print; exit}')"
+				sig="$(printf '%s\n' "$link_out" | awk '/signal:/ {for (i=1;i<=NF;i++) if ($i=="signal:") {print $(i+1); exit}}' | awk -F. '{print $1}')"
+				;;
+		esac
+	fi
+
+	if [ -z "$sig" ] && [ -r /proc/net/wireless ]; then
+		sig="$(awk '/wlan0:/ {gsub(/\./, "", $4); print $4; exit}' /proc/net/wireless 2>/dev/null || true)"
+	fi
+
+	ip="$(read_line "$IP_FILE")"
+	if [ -z "$ip" ]; then
+		ip="$(ifconfig wlan0 2>/dev/null | awk '/inet addr:/ {sub(/addr:/, "", $2); print $2; exit}')"
+	fi
+
+	bars="0"
+	if [ -n "$sig" ]; then
+		bars="$(dbm_to_bars "$sig")"
+	fi
+
+	if [ -n "$ip" ] && [ -n "$ssid" ]; then
+		write_status "CONNECTED" "$ssid" "$ip" "$sig" "$bars" "Conectado"
+	elif [ -n "$ip" ]; then
+		write_status "CONNECTED" "${last_ssid:-Wi-Fi}" "$ip" "$sig" "$bars" "Conectado"
+	elif pidof wpa_supplicant >/dev/null 2>&1; then
+		if [ -n "$ssid" ]; then
+			write_status "CONNECTING" "$ssid" "" "$sig" "$bars" "Obtendo endereço IP..."
+		else
+			write_status "CONNECTING" "$last_ssid" "" "" "0" "Conectando..."
+		fi
+	else
+		write_status "DISCONNECTED" "$last_ssid" "" "" "0" "Desconectado"
+	fi
+}
+
+do_scan() {
+	load_driver || {
+		write_status "DISCONNECTED" "" "" "" "0" "Falha ao carregar bcmdhd.ko"
+		exit 1
+	}
+	[ -x "$IW_BIN" ] || {
+		write_status "DISCONNECTED" "" "" "" "0" "Utilitário iw ausente em /stock"
+		exit 1
+	}
+
+	raw="/tmp/ultraos-wifi-raw.scan"
+	ok=0
+	try=0
+	while [ "$try" -lt 3 ]; do
+		if "$IW_BIN" dev wlan0 scan > "$raw" 2>> "$LOG_FILE"; then
+			ok=1
+			break
+		fi
+		try=$((try + 1))
+		sleep 1
+	done
+
+	if [ "$ok" -eq 0 ]; then
+		rm -f "$raw"
+		do_status
+		exit 1
+	fi
+
+	parsed="/tmp/ultraos-wifi-parsed.scan"
+	awk '
+		function flush() {
+			if (ssid != "" && sig != "") {
+				sec = (enc == 1) ? "WPA" : "OPEN"
+				sval = sig + 0
+				if (!(ssid in best) || sval > best[ssid]) {
+					best[ssid] = sval
+					bsec[ssid] = sec
+				}
+			}
+			ssid = ""; sig = ""; enc = 0
+		}
+		/^BSS / { flush(); next }
+		/^[[:space:]]*signal:/ {
+			s = $2
+			sub(/\..*/, "", s)
+			sig = s
+			next
+		}
+		/^[[:space:]]*SSID:/ {
+			val = $0
+			sub(/^[[:space:]]*SSID:[[:space:]]*/, "", val)
+			gsub(/[\r\n|]/, "", val)
+			if (val != "" && val !~ /^\\x00/) ssid = val
+			next
+		}
+		/^[[:space:]]*(RSN:|WPA:)/ { enc = 1; next }
+		/^[[:space:]]*capability:.*Privacy/ { enc = 1; next }
+		END {
+			flush()
+			for (k in best) {
+				s = best[k]
+				if (s >= -55) b = 4
+				else if (s >= -67) b = 3
+				else if (s >= -78) b = 2
+				else b = 1
+				printf "%d|%d|%s|%s\n", b, s, bsec[k], k
+			}
+		}
+	' "$raw" | sort -t'|' -k2,2nr > "$parsed"
+
+	mv -f "$parsed" "$SCAN_FILE"
+	rm -f "$raw"
+	do_status
+}
+
+do_connect() {
+	ssid="$1"
+	pass="$2"
+	[ -n "$ssid" ] || {
+		write_status "DISCONNECTED" "" "" "" "0" "Nome da rede vazio"
+		exit 1
+	}
+
+	write_status "CONNECTING" "$ssid" "" "" "0" "Conectando a $ssid..."
+	load_driver || {
+		write_status "DISCONNECTED" "$ssid" "" "" "0" "Falha ao carregar driver Wi-Fi"
+		exit 1
+	}
+
+	es="$(escape_wpa "$ssid")"
+	{
+		printf 'ctrl_interface=/run/wpa_supplicant\n'
+		printf 'update_config=0\n'
+		printf 'country=BR\n\n'
+		printf 'network={\n'
+		printf '\tssid="%s"\n' "$es"
+		printf '\tscan_ssid=1\n'
+		if [ -n "$pass" ]; then
+			ep="$(escape_wpa "$pass")"
+			printf '\tpsk="%s"\n' "$ep"
+		else
+			printf '\tkey_mgmt=NONE\n'
+		fi
+		printf '}\n'
+	} > "${WPA_CONF}.tmp"
+	mv -f "${WPA_CONF}.tmp" "$WPA_CONF"
+	chmod 0600 "$WPA_CONF" 2>/dev/null || true
+	printf '%s\n' "$ssid" > "$LAST_SSID_FILE"
+	printf '1\n' > "$ENABLED_FILE"
+	sync
+
+	if ! start_client; then
+		write_status "DISCONNECTED" "$ssid" "" "" "0" "wpa_supplicant falhou"
+		exit 1
+	fi
+
+	i=0
+	while [ "$i" -lt 20 ]; do
+		sleep 1
+		ip="$(read_line "$IP_FILE")"
+		if [ -n "$ip" ]; then
+			do_status
+			exit 0
+		fi
+		i=$((i + 1))
+	done
+
+	link_out=""
+	if [ -x "$IW_BIN" ]; then
+		link_out="$("$IW_BIN" dev wlan0 link 2>/dev/null || true)"
+	fi
+	case "$link_out" in
+		*"Connected to"*)
+			write_status "CONNECTING" "$ssid" "" "" "0" "Associado, aguardando DHCP..."
+			;;
+		*)
+			stop_client
+			write_status "DISCONNECTED" "$ssid" "" "" "0" "Senha incorreta ou rede fora de alcance"
+			;;
+	esac
+	exit 1
+}
+
+case "${1:-status}" in
+	boot)
+		import_sd_wifi_txt
+		enabled="$(read_line "$ENABLED_FILE")"
+		[ -z "$enabled" ] && enabled="1"
+		if [ "$enabled" = "0" ]; then
+			write_status "OFF" "" "" "" "0" "Wi-Fi desativado"
+			exit 0
+		fi
+		if load_driver; then
+			if [ -f "$WPA_CONF" ]; then
+				start_client || true
+				sleep 1
+			fi
+		fi
+		do_status
+		;;
+	on)
+		printf '1\n' > "$ENABLED_FILE"
+		sync
+		if ! load_driver; then
+			write_status "DISCONNECTED" "" "" "" "0" "Falha ao carregar bcmdhd.ko"
+			exit 1
+		fi
+		if [ -f "$WPA_CONF" ]; then
+			start_client || true
+		fi
+		do_status
+		;;
+	off)
+		printf '0\n' > "$ENABLED_FILE"
+		sync
+		stop_client
+		ifconfig wlan0 down 2>/dev/null || true
+		write_status "OFF" "" "" "" "0" "Wi-Fi desativado"
+		;;
+	scan)
+		do_scan
+		;;
+	connect)
+		shift
+		do_connect "${1:-}" "${2:-}"
+		;;
+	forget)
+		stop_client
+		rm -f "$WPA_CONF" "$LAST_SSID_FILE"
+		sync
+		write_status "DISCONNECTED" "" "" "" "0" "Rede esquecida"
+		;;
+	status)
+		do_status
+		;;
+	*)
+		echo "Uso: ultraos-wifi {boot|on|off|scan|connect <ssid> [pass]|forget|status}" >&2
+		exit 1
+		;;
+esac

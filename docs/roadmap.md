@@ -54,7 +54,7 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 3 — Primeiro Boot Mínimo no microSD (Modo 1) *(Boot gráfico/evdev validado; Wi-Fi/SSH pendente em `0.4`)*
+## Fase 3 — Primeiro Boot Mínimo no microSD (Modo 1) *(Boot gráfico/evdev validado; Wi-Fi nativo implementado em `0.4`)*
 
 **Objetivo:** iniciar o UltraOS **100% pelo cartão microSD**, sem realizar nenhuma escrita no eMMC.
 
@@ -62,36 +62,37 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
   - ✅ `boot/boot.cmd` compilado em `boot.scr` no cartão microSD (com ajuste de 60.01 Hz no DTB via `fdt set`).
   - ✅ `initrd` próprio montando explicitamente o cartão microSD (validando `0 SETORES` escritos em `mmcblk0` e `mmcblk0p2` desmontada).
   - ✅ Tela inicial renderizada corretamente em **1600×1440** (rotação 270°), leitura completa de botões/analógico TMR (`evdev`), brilho, reboot/poweroff e retorno ao stock ao remover o cartão.
-  - ⏳ Conexão Wi-Fi (`bcmdhd.ko` + `wpa_supplicant`) e SSH ativos (planejado na fase `0.4`).
-- **Critério de conclusão:** boot real e controles concluídos; resta ativar Wi-Fi + SSH.
+  - 🟡 Conexão Wi-Fi (`bcmdhd.ko` RO + `wpa_supplicant` + `udhcpc` + `ntpd`) e teclado virtual (OSK) implementados localmente na **`0.4`** *(aguardando validação em hardware real; SSH previsto após estabilização da rede)*.
+- **Critério de conclusão:** boot real e controles concluídos; validar Wi-Fi em hardware real na `0.4`.
 
 ---
 
-## Fase 4 — Subsistemas de Hardware (HAL e Daemons) *(Áudio DAC, Deep Sleep e persistência `0.2` validados; Emulação RO `0.3` pronta localmente)*
+## Fase 4 — Subsistemas de Hardware (HAL e Daemons) *(Áudio DAC, Deep Sleep e Emulação RO `0.3` validados; Wi-Fi/OTA `0.4` prontos localmente)*
 
 **Objetivo:** entregar abstrações estáveis e eficientes para todo o hardware do GKD 350H Ultra.
 
 - **Entregáveis:**
-  - Pilha gráfica KMSDRM com rotação via `librga` + aceleração Mali (`libmali` GLES/EGL/Vulkan) *(UI nativa em `0.4`; RetroArch/emuladores já usam KMS/GLES de `/stock` na `0.3`)*.
-  - ✅ Subsistema de áudio ALSA direto (`src/libs/ultraos_audio.c`) para o DAC **ESS ES9018K2M** — descoberta de mixer, unmute, auto-release de 1,5 s e restauração automática de volume com *regmap bounce* no *wake* validados na `0.2`; na **`0.3`**, *suspend* determinístico (zero `EBUSY`) e ajuste de volume / *wake restore* durante jogos.
-  - ✅ Energia/botões: controle de brilho sem flash no *wake*, leitura de bateria, *deep sleep* com *cooldown* de `KEY_POWER` (1,25 s), monitoramento térmico (`thermal_zone0`) e perfis de CPU (`policy0`/`policy4`) validados na `0.2`; na **`0.3`**, Deep Sleep (`SIGSTOP`/`SIGCONT`) e `Vol+/Vol-` também ativos durante emulação.
+  - Pilha gráfica KMSDRM com rotação via `librga` + aceleração Mali (`libmali` GLES/EGL/Vulkan) *(UI nativa em `0.5`; RetroArch/emuladores já usam KMS/GLES de `/stock` desde a `0.3`)*.
+  - ✅ Subsistema de áudio ALSA direto (`src/libs/ultraos_audio.c`) para o DAC **ESS ES9018K2M** — descoberta de mixer, unmute, auto-release de 1,5 s e restauração automática de volume com *regmap bounce* no *wake* validados na `0.2`; *suspend* determinístico e volume/*wake restore* em jogos validados na **`0.3`**.
+  - ✅ Energia/botões: controle de brilho sem flash no *wake*, leitura de bateria, *deep sleep* com *cooldown* de `KEY_POWER` (1,25 s), monitoramento térmico (`thermal_zone0`) e perfis de CPU (`policy0`/`policy4`) validados na `0.2`; Deep Sleep (`SIGSTOP`/`SIGCONT`) e `Vol+/Vol-` em jogos validados na **`0.3`**.
   - ✅ Persistência segura em microSD FAT32 único (`/boot/ultraos-data` → `/data` e `/boot` → `/mnt/sd`, com remount RO limpo no `rcK`).
+  - 🟡 Wi-Fi nativo (`ultraos-wifi` + `ultraos-udhcpc.script` + CA bundle `/stock/etc/ssl/cacert.pem.system` + `ntpd`) implementado localmente na **`0.4`**.
   - Suporte a Bluetooth (`ap6611s`/Broadcom), vibração (`FF_RUMBLE`), modo USB gadget (MTP/UMS/ADB opcional) e saída de vídeo externa (HDMI / USB-C DP).
 - **Critério de conclusão:** bateria, sono/retorno, áudio Hi-Fi, rede, brilho e vídeo 60 Hz validados em testes prolongados no microSD.
 
 ---
 
-## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell XMB `0.2` validado; Emulação `0.3` pronta localmente)*
+## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell XMB `0.2` e Emulação `0.3` validados; Wi-Fi/OSK/OTA `0.4` prontos localmente)*
 
 **Objetivo:** entregar a experiência completa do **UltraOS v1.0** em **1600×1440 (10:9)**, 100% navegável por botões físicos (sem touchscreen).
 
 - **Entregáveis:**
-  - ✅ Shell/UI **XMB Tactile Anodized Hi-Fi** (`src/ui/ultraos-xmb.c`) com **5 categorias limpas** (`Jogos` com `PICO-8` integrado nas plataformas, `Ports`, `Música`, `Conquistas`, `Sistema`), fontes anti-aliased PT-BR (`tools/build/gen-font-header.py`), seletor rápido fade/brilho por cor, **2 ondas assíncronas estilo PSP apenas no fundo**, Menu Rápido (`HOME`), favoritos e **Diagnóstico & Controles** integrados — validado em hardware real na `0.2` *(versão GLES 2.0/RGA 60 fps em `0.4`)*.
+  - ✅ Shell/UI **XMB Tactile Anodized Hi-Fi** (`src/ui/ultraos-xmb.c`) com **5 categorias limpas** (`Jogos` com `PICO-8` integrado nas plataformas, `Ports`, `Música`, `Conquistas`, `Sistema`), fontes anti-aliased PT-BR (`tools/build/gen-font-header.py`), seletor rápido fade/brilho por cor, **2 ondas assíncronas estilo PSP apenas no fundo**, Menu Rápido (`HOME`), favoritos e **Diagnóstico & Controles** integrados — validado em hardware real na `0.2`.
   - ✅ Sistema de **SFX estilo PS5** (*whoom*, *tik-bloom*, *zhoom*, *woosh*, *pulse*, *chime*) sintetizados em memória com volume/mudo independente e liberação limpa do ALSA — validado em hardware real na `0.2`.
-  - 🟡 **Emulação jogável híbrida RO sobre `/stock` (`0.3`):** symlinks RO (`/lib`, `/usr/lib`, `/usr/lib32`, `/usr/share`, `/etc/fonts`, `/etc/ssl`), launcher POSIX (`ultraos-launch`), **20 plataformas v1.0** (até Saturn, Dreamcast e N64 + PICO-8), troca de core por `[Y]`, subpastas `DIR`, filtro inteligente de CD (`.bin`/`.img` quando há `.cue`/`.gdi`/`.chd`/`.m3u`), `linuxraw` (`/dev/input/js0`), `video_rotation` automático, saves/states/BIOS/logs 100% no microSD *(aguardando validação em hardware real)*.
-  - Menus de sistema (Wi-Fi, Bluetooth, Áudio/DAC `ES9018K2M`, Tema e ondas PSP, SFX, Energia/Sleep, Armazenamento microSD e Atualizações) *(rede/BT em `0.4`)*.
-  - **Player de Música Hi-Fi** limpo com suporte a PCM Hi-Res/FLAC/WAV/ALAC/OGG/MP3/DSD, *gapless* e osciloscópio leve *(em `0.4`)*.
-  - **RetroAchievements online** e **Ports** (PortMaster + camada `armhf` 32-bit) *(em `0.4`; modo Hardcore/Softcore já persistido na `0.3`)*.
+  - ✅ **Emulação jogável híbrida RO sobre `/stock` (`0.3`):** symlinks RO (`/lib`, `/usr/lib`, `/usr/lib32`, `/usr/share`, `/etc/fonts`, `/etc/ssl`), launcher POSIX (`ultraos-launch`), **20 plataformas v1.0** (até Saturn, Dreamcast e N64 + PICO-8), troca de core por `[Y]`, subpastas `DIR`, filtro inteligente de CD, `input_driver = "sdl2"` + `linuxraw` joypad (`/dev/input/js0`), `video_rotation` automático, saves/states/BIOS/logs 100% no microSD — **validado em hardware real** (jogos abrindo).
+  - 🟡 **Menus de Wi-Fi, Teclado Virtual (OSK) e Atualização OTA (`0.4`):** varredura/conexão de redes, importação opcional `/wifi.txt`, OSK 3 páginas navegável por botões, indicador dinâmico Wi-Fi no cabeçalho e proteção contra sleep/poweroff durante gravação OTA *(aguardando validação em hardware real; BT em `0.5`)*.
+  - **Player de Música Hi-Fi** limpo com suporte a PCM Hi-Res/FLAC/WAV/ALAC/OGG/MP3/DSD, *gapless* e osciloscópio leve *(em `0.5`)*.
+  - **RetroAchievements online** e **Ports** (PortMaster + camada `armhf` 32-bit) *(em `0.5`; modo Hardcore/Softcore já persistido desde a `0.3`)*.
   - *(Planejado após estabilização)* Migração gradual para userland/cores **Buildroot standalone (Método 2)**.
 - **Critério de conclusão:** uso diário completo a partir do cartão microSD comum sem depender de SSH.
 
@@ -102,8 +103,8 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 **Objetivo:** distribuir imagens e atualizações seguras para o cartão microSD, mantendo o eMMC intacto, e evoluir o sistema após a v1.0.
 
 - **Entregáveis:**
-  - Imagem gravável para **microSD comum** (sem exigir microSD Express) e script de atualização atômica com verificação de hash (`rootfs.new` → `rootfs.squashfs`).
-  - Mecanismo de *rollback* simples no próprio microSD caso uma atualização falhe.
+  - 🟡 Atualização atômica OTA (`ultraos-ota`) e ZIP local (`/ultraos-update.zip`) com validação `SHA256SUMS`, *magic check* (`hexdump`), gravação `.new` com releitura SHA-256 e promoção atômica no `boot/initrd/init` — implementado localmente na **`0.4`** *(suporta repo público ou PAT fino em `/data/ota-token.txt`)*.
+  - 🟡 Mecanismo de *rollback* automático no `initrd` (`backup/rootfs.squashfs.prev`) e manual pela interface OTA — implementado localmente na **`0.4`**.
   - **Update Extra Pós-v1.0:** avaliação e empacotamento opcional de **PS2, GameCube e Nintendo Wii** (após validação térmica, de RAM e desempenho no RK3576S).
   - *(Opcional futuro)* Estudo de coexistência *side-by-side* no eMMC (Modo 2) apenas para usuários avançados com backup validado.
 - **Critério de conclusão:** pacote de atualização 100% microSD validado com *rollback* funcional e roadmap pós-v1.0 documentado.

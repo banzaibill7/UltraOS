@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.3 - Empacotador do Modo 1 (100% microSD)
+# UltraOS 0.4 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr
@@ -127,7 +127,9 @@ chmod 755 "$ROOTFS_ROOT/bin/busybox"
 for app in sh ash ls cat cp mv rm mkdir rmdir ln mount umount grep sed awk tr \
            echo printf sleep usleep hostname mkswap swapon swapoff sync reboot \
            poweroff halt dmesg ps kill uname free df clear id vi find head tail cut sort \
-           basename dirname env chmod date wc touch stat readlink tee test "["; do
+           basename dirname env chmod date wc touch stat readlink tee test "[" \
+           insmod rmmod lsmod ifconfig route udhcpc unzip sha256sum ntpd \
+           killall pidof timeout mktemp ping wget hexdump; do
 	ln -sf busybox "$ROOTFS_ROOT/bin/$app"
 done
 for app in init switch_root; do
@@ -141,6 +143,10 @@ ln -sf ../stock/usr/lib32 "$ROOTFS_ROOT/usr/lib32"
 ln -sf ../stock/usr/share "$ROOTFS_ROOT/usr/share"
 ln -sf ../stock/etc/fonts "$ROOTFS_ROOT/etc/fonts"
 ln -sf ../stock/etc/ssl "$ROOTFS_ROOT/etc/ssl"
+ln -sf ../run/resolv.conf "$ROOTFS_ROOT/etc/resolv.conf"
+ln -sf ../stock/etc/protocols "$ROOTFS_ROOT/etc/protocols"
+ln -sf ../stock/etc/services "$ROOTFS_ROOT/etc/services"
+ln -sf ../stock/etc/pki "$ROOTFS_ROOT/etc/pki"
 
 cp -a "$REPO_ROOT/rootfs/overlay/etc/." "$ROOTFS_ROOT/etc/"
 chmod 755 "$ROOTFS_ROOT/etc/init.d/rcS" "$ROOTFS_ROOT/etc/init.d/rcK"
@@ -148,6 +154,12 @@ cp "$OUT/ultraos-xmb" "$ROOTFS_ROOT/usr/bin/ultraos-xmb"
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-xmb"
 cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-launch" "$ROOTFS_ROOT/usr/bin/ultraos-launch"
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-launch"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-wifi" "$ROOTFS_ROOT/usr/bin/ultraos-wifi"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-wifi"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-udhcpc.script" "$ROOTFS_ROOT/usr/bin/ultraos-udhcpc.script"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-udhcpc.script"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-ota" "$ROOTFS_ROOT/usr/bin/ultraos-ota"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-ota"
 
 mksquashfs "$ROOTFS_ROOT" "$SD_P1/ultraos/rootfs.squashfs" \
 	-comp xz -b 131072 -all-root -noappend -no-progress

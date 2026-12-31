@@ -1,0 +1,677 @@
+#!/bin/sh
+# UltraOS 0.4 - Atualizador OTA atomico 100% microSD com backup e rollback
+#
+# Subcomandos: status | check | install | install-local | rollback | parse-test <json>
+#
+# Suporta repositorio GitHub publico OU privado (token em /data/ota-token.txt).
+# Nunca registra o token em logs.
+
+export LD_LIBRARY_PATH="/stock/usr/lib"
+
+STATUS_FILE="/run/ultraos-ota.status"
+META_FILE="/run/ultraos-ota.meta"
+LOG_FILE="/data/ultraos-ota.log"
+REPO_FILE="/data/ota-repo.txt"
+TOKEN_FILE="/data/ota-token.txt"
+INST_ID_FILE="/data/ota-installed.id"
+DEFAULT_REPO="banzaibill7/UltraOS"
+
+find_curl() {
+	for c in /stock/usr/bin/curl /stock/bin/curl; do
+		if [ -x "$c" ]; then
+			printf '%s' "$c"
+			return 0
+		fi
+	done
+	c="$(command -v curl 2>/dev/null || true)"
+	if [ -n "$c" ] && [ -x "$c" ]; then
+		printf '%s' "$c"
+		return 0
+	fi
+	return 1
+}
+
+read_trim() {
+	[ -r "$1" ] && head -n 1 "$1" | tr -d ' \t\r\n'
+}
+
+get_current_version() {
+	if [ -r /etc/os-release ]; then
+		v="$(grep '^VERSION=' /etc/os-release | head -n 1 | cut -d= -f2- | tr -d '" \t\r\n')"
+		[ -n "$v" ] && { printf '%s' "$v"; return; }
+	fi
+	printf '0.0'
+}
+
+get_repo() {
+	r="$(read_trim "$REPO_FILE")"
+	[ -n "$r" ] && printf '%s' "$r" || printf '%s' "$DEFAULT_REPO"
+}
+
+get_token() {
+	read_trim "$TOKEN_FILE"
+}
+
+import_sd_token() {
+	cur_tok="$(get_token)"
+	[ -n "$cur_tok" ] && return 0
+	[ -r /mnt/sd/ota-token.txt ] || return 0
+	sd_tok="$(read_trim /mnt/sd/ota-token.txt)"
+	[ -n "$sd_tok" ] || return 0
+	mkdir -p /data 2>/dev/null || true
+	umask 077
+	printf '%s\n' "$sd_tok" > "${TOKEN_FILE}.tmp" 2>/dev/null || return 0
+	chmod 0600 "${TOKEN_FILE}.tmp" 2>/dev/null || true
+	mv -f "${TOKEN_FILE}.tmp" "$TOKEN_FILE" 2>/dev/null || return 0
+	sync
+}
+
+get_ca_bundle() {
+	for c in \
+		/stock/etc/ssl/cacert.pem.system \
+		/stock/etc/ssl/certs/ca-certificates.crt \
+		/etc/ssl/certs/ca-certificates.crt \
+		/run/rocknix/cacert.pem \
+		/stock/etc/ssl/cacert.pem \
+		/stock/etc/pki/tls/certs/ca-bundle.crt; do
+		if [ -f "$c" ]; then
+			printf '%s' "$c"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ensure_clock_sane() {
+	yr="$(date +%Y 2>/dev/null || echo 0)"
+	case "$yr" in
+		''|*[!0-9]*) yr=0 ;;
+	esac
+	if [ "$yr" -lt 2025 ]; then
+		timeout 6 ntpd -q -n -p pool.ntp.org >/dev/null 2>&1 || true
+	fi
+}
+
+# Imprime 1 se $1 > $2, 0 se igual, -1 se $1 < $2
+version_cmp() {
+	awk -v a="$1" -v b="$2" '
+		function norm(v,    pre, s, n, i, p) {
+			pre = 0
+			sub(/^[vV]/, "", v)
+			if (v ~ /^a[0-9]/) { pre = 1; sub(/^a/, "", v) }
+			if (index(v, "-") > 0) { pre = 1; sub(/-.*/, "", v) }
+			n = split(v, p, ".")
+			s = ""
+			for (i = 1; i <= 4; i++) {
+				if (i <= n && p[i] ~ /^[0-9]+$/) num[i] = p[i] + 0
+				else num[i] = 0
+			}
+			return pre
+		}
+		BEGIN {
+			pa = norm(a)
+			for (i = 1; i <= 4; i++) na[i] = num[i]
+			pb = norm(b)
+			for (i = 1; i <= 4; i++) nb[i] = num[i]
+			for (i = 1; i <= 4; i++) {
+				if (na[i] > nb[i]) { print "1"; exit }
+				if (na[i] < nb[i]) { print "-1"; exit }
+			}
+			if (pa < pb) { print "1"; exit }
+			if (pa > pb) { print "-1"; exit }
+			print "0"
+		}
+	'
+}
+
+has_backup_flag() {
+	if [ -f /boot/ultraos/backup/rootfs.squashfs.prev ] || [ -f /boot/ultraos/backup/initrd.uimg ]; then
+		printf '1'
+	else
+		printf '0'
+	fi
+}
+
+has_token_flag() {
+	tok="$(get_token)"
+	[ -n "$tok" ] && printf '1' || printf '0'
+}
+
+write_status() {
+	st="$1"
+	latest="$2"
+	asset="$3"
+	aid="$4"
+	sz="$5"
+	prog="$6"
+	msg="$7"
+	cur="$(get_current_version)"
+	hb="$(has_backup_flag)"
+	ht="$(has_token_flag)"
+	{
+		printf 'STATE=%s\n' "$st"
+		printf 'CURRENT=%s\n' "$cur"
+		printf 'LATEST=%s\n' "$latest"
+		printf 'ASSET=%s\n' "$asset"
+		printf 'ASSET_ID=%s\n' "$aid"
+		printf 'SIZE=%s\n' "$sz"
+		printf 'PROGRESS=%s\n' "$prog"
+		printf 'HAS_BACKUP=%s\n' "$hb"
+		printf 'HAS_TOKEN=%s\n' "$ht"
+		printf 'MSG=%s\n' "$msg"
+	} > "${STATUS_FILE}.tmp"
+	mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE"
+}
+
+load_kv() {
+	file="$1"
+	key="$2"
+	[ -r "$file" ] || return 0
+	grep "^${key}=" "$file" | head -n 1 | cut -d= -f2- | tr -d '\r'
+}
+
+# Tokenizer/parser JSON puro em POSIX/BusyBox awk (independente de espacos/quebras)
+parse_releases_json_safe() {
+	awk '
+		{ buf = buf $0 " " }
+		END {
+			n = length(buf)
+			i = 1
+			obj_depth = 0
+			arr_depth = 0
+			in_assets = 0
+			assets_arr_depth = 0
+			expect_val = 0
+
+			rel_tag = ""
+			rel_draft = 0
+			rel_matched = 0
+			m_id = ""; m_name = ""; m_size = "0"; m_api = ""; m_dl = ""
+			ast_id = ""; ast_name = ""; ast_size = "0"; ast_api = ""; ast_dl = ""
+
+			while (i <= n) {
+				c = substr(buf, i, 1)
+				if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+					i++
+					continue
+				}
+				if (c == "\"") {
+					i++
+					sval = ""
+					while (i <= n) {
+						sc = substr(buf, i, 1)
+						if (sc == "\\") {
+							i++
+							if (i <= n) {
+								ec = substr(buf, i, 1)
+								if (ec == "\"" || ec == "\\" || ec == "/") sval = sval ec
+								else sval = sval "\\" ec
+								i++
+							}
+						} else if (sc == "\"") {
+							i++
+							break
+						} else {
+							sval = sval sc
+							i++
+						}
+					}
+					if (!expect_val) {
+						cur_key[obj_depth] = sval
+					} else {
+						k = cur_key[obj_depth]
+						if (obj_depth == 1) {
+							if (k == "tag_name") rel_tag = sval
+						} else if (obj_depth == 2 && in_assets && arr_depth == assets_arr_depth) {
+							if (k == "name") ast_name = sval
+							else if (k == "url") ast_api = sval
+							else if (k == "browser_download_url") ast_dl = sval
+						}
+						expect_val = 0
+					}
+					continue
+				}
+				if (c == "{") {
+					obj_depth++
+					cur_key[obj_depth] = ""
+					expect_val = 0
+					if (obj_depth == 1) {
+						rel_tag = ""
+						rel_draft = 0
+						rel_matched = 0
+						in_assets = 0
+						assets_arr_depth = 0
+						m_id = ""; m_name = ""; m_size = "0"; m_api = ""; m_dl = ""
+					} else if (obj_depth == 2 && in_assets && arr_depth == assets_arr_depth) {
+						ast_id = ""; ast_name = ""; ast_size = "0"; ast_api = ""; ast_dl = ""
+					}
+					i++
+					continue
+				}
+				if (c == "}") {
+					if (obj_depth == 2 && in_assets && arr_depth == assets_arr_depth) {
+						if (!rel_matched && ast_name ~ /^ultraos-.*-sd-p1\.zip$/) {
+							if (ast_id == "" && ast_api ~ /\/assets\/[0-9]+$/) {
+								ast_id = ast_api
+								sub(/.*\/assets\//, "", ast_id)
+							}
+							rel_matched = 1
+							m_id = ast_id
+							m_name = ast_name
+							m_size = (ast_size != "" ? ast_size : "0")
+							m_api = ast_api
+							m_dl = ast_dl
+						}
+					} else if (obj_depth == 1) {
+						if (!rel_draft && rel_tag != "" && rel_matched) {
+							printf "TAG=%s\nASSET_ID=%s\nASSET_NAME=%s\nASSET_SIZE=%s\nAPI_URL=%s\nDL_URL=%s\n", rel_tag, m_id, m_name, m_size, m_api, m_dl
+							exit 0
+						}
+					}
+					cur_key[obj_depth] = ""
+					if (obj_depth > 0) obj_depth--
+					expect_val = 0
+					i++
+					continue
+				}
+				if (c == "[") {
+					arr_depth++
+					if (expect_val && obj_depth == 1 && cur_key[1] == "assets") {
+						in_assets = 1
+						assets_arr_depth = arr_depth
+					}
+					expect_val = 0
+					i++
+					continue
+				}
+				if (c == "]") {
+					if (in_assets && arr_depth == assets_arr_depth) {
+						in_assets = 0
+						assets_arr_depth = 0
+					}
+					if (arr_depth > 0) arr_depth--
+					expect_val = 0
+					i++
+					continue
+				}
+				if (c == ":") {
+					expect_val = 1
+					i++
+					continue
+				}
+				if (c == ",") {
+					expect_val = 0
+					i++
+					continue
+				}
+				# Token nao-string: numero, true, false, null
+				tok = ""
+				while (i <= n) {
+					tc = substr(buf, i, 1)
+					if (tc ~ /[A-Za-z0-9_.+-]/) {
+						tok = tok tc
+						i++
+					} else {
+						break
+					}
+				}
+				if (tok == "") {
+					i++
+					continue
+				}
+				if (expect_val) {
+					k = cur_key[obj_depth]
+					if (obj_depth == 1 && k == "draft") {
+						rel_draft = (tok == "true") ? 1 : 0
+					} else if (obj_depth == 2 && in_assets && arr_depth == assets_arr_depth) {
+						if (k == "id") ast_id = tok
+						else if (k == "size") ast_size = tok
+					}
+					expect_val = 0
+				}
+			}
+		}
+	' "$1"
+}
+
+file_magic_hex() {
+	hexdump -n 4 -e '4/1 "%02x"' "$1" 2>/dev/null
+}
+
+check_updates() {
+	mkdir -p /data 2>/dev/null || true
+	import_sd_token
+	cur="$(get_current_version)"
+	repo="$(get_repo)"
+	tok="$(get_token)"
+	ca="$(get_ca_bundle)"
+	curl_bin="$(find_curl || true)"
+
+	printf '=== OTA check (%s) repo=%s token=%s ===\n' "$(date 2>/dev/null || echo '?')" "$repo" "$(has_token_flag)" > "$LOG_FILE"
+
+	if [ -z "$curl_bin" ] || [ ! -x "$curl_bin" ]; then
+		write_status "ERROR" "" "" "" "0" "0" "curl ausente em /stock"
+		exit 1
+	fi
+	if [ -z "$ca" ]; then
+		write_status "ERROR" "" "" "" "0" "0" "Certificado TLS ausente"
+		exit 1
+	fi
+
+	ensure_clock_sane
+
+	write_status "CHECKING" "" "" "" "0" "10" "Consultando GitHub Releases..."
+	json="/tmp/ota-releases.json"
+	rm -f "$json" "$META_FILE"
+
+	if [ -n "$tok" ]; then
+		code="$("$curl_bin" -sS --connect-timeout 10 --max-time 25 --cacert "$ca" \
+			-H "User-Agent: UltraOS-OTA/$cur" \
+			-H "Accept: application/vnd.github+json" \
+			-H "Authorization: Bearer $tok" \
+			-o "$json" -w '%{http_code}' \
+			"https://api.github.com/repos/${repo}/releases?per_page=10" 2>> "$LOG_FILE")"
+		crc=$?
+	else
+		code="$("$curl_bin" -sS --connect-timeout 10 --max-time 25 --cacert "$ca" \
+			-H "User-Agent: UltraOS-OTA/$cur" \
+			-H "Accept: application/vnd.github+json" \
+			-o "$json" -w '%{http_code}' \
+			"https://api.github.com/repos/${repo}/releases?per_page=10" 2>> "$LOG_FILE")"
+		crc=$?
+	fi
+
+	printf 'HTTP=%s curl_rc=%s\n' "$code" "$crc" >> "$LOG_FILE"
+
+	if [ "$crc" -eq 60 ]; then
+		rm -f "$json"
+		write_status "ERROR" "" "" "" "0" "0" "Erro TLS (verifique relógio/certificado)"
+		exit 1
+	fi
+	if [ "$crc" -ne 0 ]; then
+		rm -f "$json"
+		write_status "ERROR" "" "" "" "0" "0" "Sem conexão ou DNS indisponível"
+		exit 1
+	fi
+
+	if [ "$code" = "401" ] || [ "$code" = "403" ] || [ "$code" = "404" ]; then
+		rm -f "$json"
+		if [ -z "$tok" ]; then
+			write_status "ERROR" "" "" "" "0" "0" "Repo privado: torne público ou configure token OTA"
+		else
+			write_status "ERROR" "" "" "" "0" "0" "Token OTA inválido ou sem permissão Contents:Read"
+		fi
+		exit 1
+	fi
+
+	if [ "$code" != "200" ]; then
+		rm -f "$json"
+		write_status "ERROR" "" "" "" "0" "0" "Erro HTTP $code no GitHub"
+		exit 1
+	fi
+
+	parse_releases_json_safe "$json" > "$META_FILE"
+	rm -f "$json"
+
+	tag="$(load_kv "$META_FILE" TAG)"
+	aname="$(load_kv "$META_FILE" ASSET_NAME)"
+	aid="$(load_kv "$META_FILE" ASSET_ID)"
+	asz="$(load_kv "$META_FILE" ASSET_SIZE)"
+
+	if [ -z "$tag" ] || [ -z "$aname" ]; then
+		rm -f "$META_FILE"
+		write_status "ERROR" "" "" "" "0" "0" "Nenhum pacote sd-p1.zip encontrado"
+		exit 1
+	fi
+
+	cmp="$(version_cmp "$tag" "$cur")"
+	inst_id="$(read_trim "$INST_ID_FILE")"
+	if [ "$cmp" = "1" ]; then
+		write_status "AVAILABLE" "$tag" "$aname" "$aid" "$asz" "0" "Nova versão $tag disponível!"
+	elif [ "$cmp" = "0" ] && [ -n "$inst_id" ] && [ -n "$aid" ] && [ "$aid" != "$inst_id" ]; then
+		write_status "AVAILABLE" "$tag" "$aname" "$aid" "$asz" "0" "Revisão atualizada da $tag disponível!"
+	else
+		write_status "UP_TO_DATE" "$tag" "$aname" "$aid" "$asz" "100" "UltraOS $cur já está atualizado"
+	fi
+}
+
+apply_zip() {
+	zpath="$1"
+	label="$2"
+	aid="$3"
+	[ -f "$zpath" ] || {
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "ZIP de atualização ausente"
+		exit 1
+	}
+
+	stage="/tmp/ota-stage"
+	rm -rf "$stage"
+	mkdir -p "$stage"
+
+	write_status "VERIFYING" "$label" "" "$aid" "0" "93" "Extraindo e validando pacote..."
+	if ! unzip -o -q "$zpath" -d "$stage" >> "$LOG_FILE" 2>&1; then
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Falha ao extrair ZIP (corrompido?)"
+		exit 1
+	fi
+
+	for f in boot.scr SHA256SUMS ultraos/initrd.uimg ultraos/rootfs.squashfs; do
+		if [ ! -f "$stage/$f" ]; then
+			rm -rf "$stage"
+			write_status "ERROR" "$label" "" "$aid" "0" "0" "Arquivo obrigatório ausente: $f"
+			exit 1
+		fi
+	done
+
+	if ! (cd "$stage" && sha256sum -c SHA256SUMS) >> "$LOG_FILE" 2>&1; then
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Falha no SHA-256 do pacote!"
+		exit 1
+	fi
+
+	# Validacao de assinaturas U-Boot (27051956) e SquashFS LE ("hsqs" = 68737173)
+	m_boot="$(file_magic_hex "$stage/boot.scr")"
+	m_init="$(file_magic_hex "$stage/ultraos/initrd.uimg")"
+	m_sqfs="$(file_magic_hex "$stage/ultraos/rootfs.squashfs")"
+	printf 'MAGICS boot=%s initrd=%s squashfs=%s\n' "$m_boot" "$m_init" "$m_sqfs" >> "$LOG_FILE"
+	if [ "$m_boot" != "27051956" ] || [ "$m_init" != "27051956" ] || [ "$m_sqfs" != "68737173" ]; then
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Assinatura inválida em boot/initrd/rootfs"
+		exit 1
+	fi
+
+	write_status "INSTALLING" "$label" "" "$aid" "0" "96" "Gravando arquivos .new no microSD..."
+	mount -o remount,rw,noatime /boot 2>/dev/null || true
+	mkdir -p /boot/ultraos/backup 2>/dev/null || {
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Falha ao escrever em /boot"
+		exit 1
+	}
+
+	cp -f "$stage/boot.scr" /boot/boot.scr.new &&
+	cp -f "$stage/SHA256SUMS" /boot/SHA256SUMS.new &&
+	cp -f "$stage/ultraos/initrd.uimg" /boot/ultraos/initrd.uimg.new &&
+	cp -f "$stage/ultraos/rootfs.squashfs" /boot/ultraos/rootfs.squashfs.new || {
+		rm -f /boot/boot.scr.new /boot/SHA256SUMS.new /boot/ultraos/initrd.uimg.new /boot/ultraos/rootfs.squashfs.new
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Sem espaço ou erro de escrita no SD"
+		exit 1
+	}
+	sync
+
+	# Revalida SHA-256 dos arquivos .new ja gravados no microSD
+	exp_boot="$(awk '{f=$2; sub(/^\*/, "", f); if (f=="boot.scr") print $1}' "$stage/SHA256SUMS")"
+	exp_init="$(awk '{f=$2; sub(/^\*/, "", f); if (f=="ultraos/initrd.uimg") print $1}' "$stage/SHA256SUMS")"
+	exp_sqfs="$(awk '{f=$2; sub(/^\*/, "", f); if (f=="ultraos/rootfs.squashfs") print $1}' "$stage/SHA256SUMS")"
+	got_boot="$(sha256sum /boot/boot.scr.new | awk '{print $1}')"
+	got_init="$(sha256sum /boot/ultraos/initrd.uimg.new | awk '{print $1}')"
+	got_sqfs="$(sha256sum /boot/ultraos/rootfs.squashfs.new | awk '{print $1}')"
+
+	if [ "$exp_boot" != "$got_boot" ] || [ "$exp_init" != "$got_init" ] || [ "$exp_sqfs" != "$got_sqfs" ]; then
+		rm -f /boot/boot.scr.new /boot/SHA256SUMS.new /boot/ultraos/initrd.uimg.new /boot/ultraos/rootfs.squashfs.new
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Falha ao reverificar arquivos no SD"
+		exit 1
+	fi
+
+	# Backup dos arquivos vivos (rootfs anterior sera movido no initrd antes do loop mount)
+	[ -f /boot/boot.scr ] && cp -f /boot/boot.scr /boot/ultraos/backup/boot.scr
+	[ -f /boot/SHA256SUMS ] && cp -f /boot/SHA256SUMS /boot/ultraos/backup/SHA256SUMS
+	[ -f /boot/ultraos/initrd.uimg ] && cp -f /boot/ultraos/initrd.uimg /boot/ultraos/backup/initrd.uimg
+
+	mv -f /boot/boot.scr.new /boot/boot.scr &&
+	mv -f /boot/SHA256SUMS.new /boot/SHA256SUMS &&
+	mv -f /boot/ultraos/initrd.uimg.new /boot/ultraos/initrd.uimg || {
+		rm -f /boot/ultraos/rootfs.squashfs.new
+		rm -rf "$stage"
+		write_status "ERROR" "$label" "" "$aid" "0" "0" "Falha ao promover arquivos de boot"
+		exit 1
+	}
+	printf '%s\n' "$label" > /boot/ultraos/.ota-pending
+	if [ -n "$aid" ]; then
+		printf '%s\n' "$aid" > "$INST_ID_FILE"
+	fi
+	sync
+	rm -rf "$stage"
+	rm -f /tmp/ota-download.zip
+
+	write_status "READY_REBOOT" "$label" "" "$aid" "0" "100" "Pronto! Reinicie para aplicar UltraOS $label"
+}
+
+do_install() {
+	import_sd_token
+	if [ ! -f "$META_FILE" ]; then
+		check_updates || exit 1
+	fi
+	tag="$(load_kv "$META_FILE" TAG)"
+	aname="$(load_kv "$META_FILE" ASSET_NAME)"
+	aid="$(load_kv "$META_FILE" ASSET_ID)"
+	asz="$(load_kv "$META_FILE" ASSET_SIZE)"
+	api_url="$(load_kv "$META_FILE" API_URL)"
+	dl_url="$(load_kv "$META_FILE" DL_URL)"
+
+	if [ -z "$tag" ] || [ -z "$aname" ]; then
+		write_status "ERROR" "" "" "" "0" "0" "Verifique atualizações antes de instalar"
+		exit 1
+	fi
+
+	cur="$(get_current_version)"
+	cmp="$(version_cmp "$tag" "$cur")"
+	if [ "$cmp" = "-1" ]; then
+		write_status "UP_TO_DATE" "$tag" "$aname" "$aid" "$asz" "100" "Downgrade bloqueado ($tag < $cur)"
+		exit 0
+	fi
+
+	tok="$(get_token)"
+	ca="$(get_ca_bundle)"
+	curl_bin="$(find_curl || true)"
+	[ -n "$curl_bin" ] && [ -x "$curl_bin" ] || { write_status "ERROR" "$tag" "$aname" "$aid" "$asz" "0" "curl ausente em /stock"; exit 1; }
+	[ -n "$ca" ] || { write_status "ERROR" "$tag" "$aname" "$aid" "$asz" "0" "Certificado TLS ausente"; exit 1; }
+
+	ensure_clock_sane
+
+	out="/tmp/ota-download.zip"
+	rm -f "$out"
+	write_status "DOWNLOADING" "$tag" "$aname" "$aid" "$asz" "1" "Baixando UltraOS $tag..."
+
+	if [ -n "$tok" ] && [ -n "$api_url" ]; then
+		"$curl_bin" -fLsS --connect-timeout 15 --max-time 300 --cacert "$ca" \
+			-H "User-Agent: UltraOS-OTA/$cur" \
+			-H "Accept: application/octet-stream" \
+			-H "Authorization: Bearer $tok" \
+			-o "$out" "$api_url" >> "$LOG_FILE" 2>&1 &
+	else
+		"$curl_bin" -fLsS --connect-timeout 15 --max-time 300 --cacert "$ca" \
+			-H "User-Agent: UltraOS-OTA/$cur" \
+			-o "$out" "$dl_url" >> "$LOG_FILE" 2>&1 &
+	fi
+	cpid=$!
+
+	while kill -0 "$cpid" 2>/dev/null; do
+		if [ -f "$out" ] && [ "${asz:-0}" -gt 0 ] 2>/dev/null; then
+			got="$(wc -c < "$out" | tr -d ' ')"
+			pct=$((got * 92 / asz))
+			[ "$pct" -lt 1 ] && pct=1
+			[ "$pct" -gt 92 ] && pct=92
+			write_status "DOWNLOADING" "$tag" "$aname" "$aid" "$asz" "$pct" "Baixando UltraOS $tag... ${pct}%"
+		fi
+		usleep 400000 2>/dev/null || sleep 1
+	done
+
+	wait "$cpid"
+	rc=$?
+	if [ "$rc" -eq 60 ]; then
+		rm -f "$out"
+		write_status "ERROR" "$tag" "$aname" "$aid" "$asz" "0" "Erro TLS (verifique relógio/certificado)"
+		exit 1
+	fi
+	if [ "$rc" -ne 0 ] || [ ! -f "$out" ]; then
+		rm -f "$out"
+		write_status "ERROR" "$tag" "$aname" "$aid" "$asz" "0" "Falha no download (HTTP/rede)"
+		exit 1
+	fi
+
+	apply_zip "$out" "$tag" "$aid"
+}
+
+do_install_local() {
+	z=""
+	if [ -f /mnt/sd/ultraos-update.zip ]; then
+		z="/mnt/sd/ultraos-update.zip"
+	else
+		z="$(ls -1t /mnt/sd/ultraos-*-sd-p1.zip 2>/dev/null | head -n 1)"
+	fi
+	if [ -z "$z" ] || [ ! -f "$z" ]; then
+		write_status "ERROR" "" "" "" "0" "0" "Coloque ultraos-update.zip na raiz do SD"
+		exit 1
+	fi
+	printf 'LOCAL_ZIP=%s\n' "$z" > "$LOG_FILE"
+	apply_zip "$z" "local" ""
+}
+
+do_rollback() {
+	if [ ! -f /boot/ultraos/backup/rootfs.squashfs.prev ] || [ ! -f /boot/ultraos/backup/initrd.uimg ]; then
+		write_status "ERROR" "" "" "" "0" "0" "Nenhum backup anterior encontrado"
+		exit 1
+	fi
+	mount -o remount,rw,noatime /boot 2>/dev/null || true
+	cp -f /boot/ultraos/backup/rootfs.squashfs.prev /boot/ultraos/rootfs.squashfs.new &&
+	cp -f /boot/ultraos/backup/initrd.uimg /boot/ultraos/initrd.uimg &&
+	( [ ! -f /boot/ultraos/backup/boot.scr ] || cp -f /boot/ultraos/backup/boot.scr /boot/boot.scr ) &&
+	( [ ! -f /boot/ultraos/backup/SHA256SUMS ] || cp -f /boot/ultraos/backup/SHA256SUMS /boot/SHA256SUMS ) || {
+		write_status "ERROR" "" "" "" "0" "0" "Falha ao restaurar backup no SD"
+		exit 1
+	}
+	printf 'rollback\n' > /boot/ultraos/.ota-pending
+	sync
+	write_status "READY_REBOOT" "backup" "" "" "0" "100" "Rollback preparado! Reinicie o aparelho."
+}
+
+do_status() {
+	import_sd_token
+	if [ ! -f "$STATUS_FILE" ]; then
+		write_status "IDLE" "" "" "" "0" "0" "Pronto para verificar atualizações"
+		return 0
+	fi
+	st="$(load_kv "$STATUS_FILE" STATE)"
+	latest="$(load_kv "$STATUS_FILE" LATEST)"
+	asset="$(load_kv "$STATUS_FILE" ASSET)"
+	aid="$(load_kv "$STATUS_FILE" ASSET_ID)"
+	sz="$(load_kv "$STATUS_FILE" SIZE)"
+	prog="$(load_kv "$STATUS_FILE" PROGRESS)"
+	msg="$(load_kv "$STATUS_FILE" MSG)"
+	write_status "${st:-IDLE}" "$latest" "$asset" "$aid" "${sz:-0}" "${prog:-0}" "${msg:-Pronto}"
+}
+
+case "${1:-status}" in
+	status) do_status ;;
+	check) check_updates ;;
+	install) do_install ;;
+	install-local) do_install_local ;;
+	rollback) do_rollback ;;
+	parse-test) parse_releases_json_safe "$2" ;;
+	*)
+		echo "Uso: ultraos-ota {status|check|install|install-local|rollback}" >&2
+		exit 1
+		;;
+esac

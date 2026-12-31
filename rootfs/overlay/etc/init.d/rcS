@@ -1,15 +1,23 @@
 #!/bin/sh
-# UltraOS 0.3 - Inicializacao do userland (BusyBox rcS)
+# UltraOS 0.4 - Inicializacao do userland (BusyBox rcS)
 
-mkdir -p /proc /sys /dev/pts /tmp /run /run/ultraos /var/log /data /mnt/sd
+mkdir -p /proc /sys /dev/pts /tmp /run /run/ultraos /run/rocknix /var/log /data /mnt/sd
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=1777 tmpfs /tmp 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=0755 tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=0755 tmpfs /var/log 2>/dev/null || true
-mkdir -p /run/ultraos /tmp/cache 2>/dev/null || true
+mkdir -p /run/ultraos /run/rocknix /tmp/cache 2>/dev/null || true
 chmod 0700 /run/ultraos 2>/dev/null || true
+
+# Loopback local
+ifconfig lo 127.0.0.1 up 2>/dev/null || true
+
+# Corrige symlink /etc/ssl/cacert.pem -> /run/rocknix/cacert.pem do stock RO
+if [ -f /stock/etc/ssl/cacert.pem.system ]; then
+	ln -sf /stock/etc/ssl/cacert.pem.system /run/rocknix/cacert.pem 2>/dev/null || true
+fi
 
 hostname ultraos 2>/dev/null || true
 
@@ -27,7 +35,7 @@ if [ -b /dev/mmcblk1p2 ]; then
 		if mount -t "$fstype" -o rw,noatime /dev/mmcblk1p2 /data 2>/dev/null; then
 			data_mounted=1
 			mkdir -p /data/roms /data/bios /data/saves /data/states /data/screenshots \
-				/data/cores /data/music /data/ports \
+				/data/cores /data/music /data/ports /data/wifi \
 				/data/retroarch/config /data/home /data/config /data/share 2>/dev/null || true
 			mount -o bind /data /mnt/sd 2>/dev/null || true
 			echo "DATA_FS=$fstype (/dev/mmcblk1p2)" > /run/ultraos-boot.log
@@ -39,7 +47,8 @@ fi
 # Cartao FAT32 unico: remonta /boot RW, bind-monta /boot/ultraos-data em /data e /boot em /mnt/sd
 if [ "$data_mounted" -eq 0 ] && [ -d /boot ]; then
 	if mount -o remount,rw,noatime /boot 2>/dev/null; then
-		mkdir -p /boot/ultraos-data /boot/ultraos-data/retroarch/config \
+		mkdir -p /boot/ultraos/backup /boot/ultraos-data /boot/ultraos-data/wifi \
+			/boot/ultraos-data/retroarch/config \
 			/boot/ultraos-data/home /boot/ultraos-data/config /boot/ultraos-data/share \
 			/boot/roms /boot/bios /boot/saves /boot/states /boot/screenshots \
 			/boot/cores /boot/music /boot/ports 2>/dev/null || true
@@ -53,7 +62,7 @@ fi
 
 if [ "$data_mounted" -eq 0 ]; then
 	mount -t tmpfs -o noatime,mode=0755 tmpfs /data 2>/dev/null || true
-	mkdir -p /data/retroarch/config /data/home /data/config /data/share \
+	mkdir -p /data/wifi /data/retroarch/config /data/home /data/config /data/share \
 		/mnt/sd/roms /mnt/sd/bios /mnt/sd/saves /mnt/sd/states /mnt/sd/screenshots \
 		/mnt/sd/cores /mnt/sd/music /mnt/sd/ports 2>/dev/null || true
 	echo "DATA_FS=tmpfs (fallback)" > /run/ultraos-boot.log
@@ -66,7 +75,7 @@ if [ -r /sys/block/mmcblk0/stat ]; then
 	emmc_wr="${7:-?}"
 fi
 {
-	echo "ULTRAOS_VERSION=0.3"
+	echo "ULTRAOS_VERSION=0.4"
 	echo "EMMC_SECTORS_WRITTEN=$emmc_wr"
 	if [ -d /stock/etc ]; then
 		echo "STOCK_RO=MOUNTED"
@@ -79,3 +88,8 @@ fi
 		echo "RETROARCH_STOCK=ABSENT"
 	fi
 } >> /run/ultraos-boot.log
+
+# Inicializa Wi-Fi em background (nao bloqueia abertura da XMB)
+if [ -x /usr/bin/ultraos-wifi ]; then
+	/usr/bin/ultraos-wifi boot >/dev/null 2>&1 &
+fi

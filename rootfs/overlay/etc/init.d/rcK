@@ -1,6 +1,7 @@
 #!/bin/sh
-# UltraOS 0.3 - Encerramento limpo (BusyBox rcK)
+# UltraOS 0.4 - Encerramento limpo (BusyBox rcK)
 
+killall wpa_supplicant udhcpc 2>/dev/null || true
 sync
 umount /mnt/sd 2>/dev/null || true
 umount /data 2>/dev/null || true

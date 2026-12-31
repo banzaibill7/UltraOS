@@ -83,6 +83,6 @@ jobs:
             gh release create "$TAG" "$ZIP" \
               --target "${GITHUB_SHA}" \
               --prerelease \
-              --title "UltraOS ${VERSION} — Emulação + XMB Tactile Modo 1 (microSD)" \
+              --title "UltraOS ${VERSION} — Wi-Fi, OTA & Emulação Modo 1 (microSD)" \
               --notes-file out/release-notes.md
           fi
