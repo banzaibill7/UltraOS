@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.2 - Empacotador do Modo 1 (100% microSD)
+# UltraOS 0.3 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr
@@ -126,17 +126,28 @@ chmod 755 "$ROOTFS_ROOT/bin/busybox"
 # Symlinks relativos do BusyBox (evita resolver contra o initramfs antes do switch_root)
 for app in sh ash ls cat cp mv rm mkdir rmdir ln mount umount grep sed awk tr \
            echo printf sleep usleep hostname mkswap swapon swapoff sync reboot \
-           poweroff halt dmesg ps kill uname free df clear id vi find head tail cut sort; do
+           poweroff halt dmesg ps kill uname free df clear id vi find head tail cut sort \
+           basename dirname env chmod date wc touch stat readlink tee test "["; do
 	ln -sf busybox "$ROOTFS_ROOT/bin/$app"
 done
 for app in init switch_root; do
 	ln -sf ../bin/busybox "$ROOTFS_ROOT/sbin/$app"
 done
 
+# Camada hibrida RO sobre /stock (zero escritas no eMMC, sem distribuir blobs)
+ln -sf stock/lib "$ROOTFS_ROOT/lib"
+ln -sf ../stock/usr/lib "$ROOTFS_ROOT/usr/lib"
+ln -sf ../stock/usr/lib32 "$ROOTFS_ROOT/usr/lib32"
+ln -sf ../stock/usr/share "$ROOTFS_ROOT/usr/share"
+ln -sf ../stock/etc/fonts "$ROOTFS_ROOT/etc/fonts"
+ln -sf ../stock/etc/ssl "$ROOTFS_ROOT/etc/ssl"
+
 cp -a "$REPO_ROOT/rootfs/overlay/etc/." "$ROOTFS_ROOT/etc/"
 chmod 755 "$ROOTFS_ROOT/etc/init.d/rcS" "$ROOTFS_ROOT/etc/init.d/rcK"
 cp "$OUT/ultraos-xmb" "$ROOTFS_ROOT/usr/bin/ultraos-xmb"
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-xmb"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-launch" "$ROOTFS_ROOT/usr/bin/ultraos-launch"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-launch"
 
 mksquashfs "$ROOTFS_ROOT" "$SD_P1/ultraos/rootfs.squashfs" \
 	-comp xz -b 131072 -all-root -noappend -no-progress

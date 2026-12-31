@@ -1,5 +1,5 @@
 #!/ultraos/busybox sh
-# UltraOS a0.1 - Early init (Modo 1: 100% microSD, eMMC somente-leitura)
+# UltraOS - Early init (Modo 1: 100% microSD, eMMC somente-leitura)
 #
 # O kernel stock (Image) descompacta seu initramfs interno e depois este por
 # cima. Como boot.cmd passa rdinit=/ultraos/init, o /init original do stock
@@ -72,7 +72,7 @@ if [ ! -x /newroot/bin/busybox ] && [ ! -x /newroot/usr/bin/busybox ]; then
 	fallback "busybox ausente em rootfs.squashfs"
 fi
 
-log "iniciando UltraOS a0.1 a partir de /dev/${disk}p1 (mmcblk0p2 intacta)"
+log "iniciando UltraOS a partir de /dev/${disk}p1 (mmcblk0p2 intacta)"
 
 $bb mkdir -p /newroot/boot /newroot/emmc-flash /newroot/dev 2>/dev/null
 $bb mount --move /sdboot /newroot/boot 2>/dev/null || $bb mount -o bind /sdboot /newroot/boot

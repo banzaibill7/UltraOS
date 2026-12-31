@@ -1,0 +1,246 @@
+#!/bin/sh
+# UltraOS 0.3 - Launcher de emulacao (Hibrido RO sobre /stock)
+# Uso: ultraos-launch <sys_id> <core_spec> <rom_path> <ra_hardcore_0_1> <analog_dpad_0_1>
+#
+# Garantia de seguranca: nenhuma escrita no eMMC (/stock e estritamente RO).
+# Configs, saves, states, BIOS, screenshots e logs ficam 100% no microSD (/data e /mnt/sd).
+
+LOG="/data/ultraos-launch.log"
+
+mkdir -p /data /data/home /data/config /data/share /data/retroarch/config \
+	/tmp/cache /run/ultraos \
+	/mnt/sd/bios /mnt/sd/saves /mnt/sd/states /mnt/sd/screenshots /mnt/sd/cores 2>/dev/null || true
+chmod 0700 /run/ultraos 2>/dev/null || true
+
+SYS_ID="${1:-unknown}"
+CORE_SPEC="${2:-}"
+ROM_PATH="${3:-}"
+RA_HARDCORE="${4:-0}"
+ANALOG_DPAD="${5:-0}"
+
+{
+	echo "=== UltraOS 0.3 Launch ==="
+	echo "DATE=$(date 2>/dev/null || echo '?')"
+	echo "SYS_ID=$SYS_ID"
+	echo "CORE_SPEC=$CORE_SPEC"
+	echo "ROM_PATH=$ROM_PATH"
+	echo "RA_HARDCORE=$RA_HARDCORE"
+	echo "ANALOG_DPAD=$ANALOG_DPAD"
+} > "$LOG"
+
+fail() {
+	msg="$1"
+	rc="$2"
+	echo "ERRO: $msg" >> "$LOG"
+	echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+	sync
+	exit "$rc"
+}
+
+[ -n "$CORE_SPEC" ] || fail "Core nao especificado" 10
+[ -f "$ROM_PATH" ] || fail "ROM nao encontrada: $ROM_PATH" 11
+
+# Ambiente totalmente isolado no microSD (zero escritas no eMMC)
+export HOME="/data/home"
+export XDG_CONFIG_HOME="/data/config"
+export XDG_DATA_HOME="/data/share"
+export XDG_CACHE_HOME="/tmp/cache"
+export XDG_RUNTIME_DIR="/run/ultraos"
+export TMPDIR="/tmp"
+export LD_LIBRARY_PATH="/stock/usr/lib/mali:/stock/usr/lib:/stock/usr/lib/pulseaudio"
+export EGL_PLATFORM="gbm"
+export VK_ICD_FILENAMES="/stock/usr/share/vulkan/icd.d/mali.json"
+unset WAYLAND_DISPLAY DISPLAY
+
+# Selecao de diretorio BIOS (prioriza /mnt/sd/bios se nao vazio, senao /mnt/sd/roms/bios)
+BIOS_DIR="/mnt/sd/bios"
+if [ -d /mnt/sd/bios ] && [ -n "$(ls -A /mnt/sd/bios 2>/dev/null)" ]; then
+	BIOS_DIR="/mnt/sd/bios"
+elif [ -d /mnt/sd/roms/bios ] && [ -n "$(ls -A /mnt/sd/roms/bios 2>/dev/null)" ]; then
+	BIOS_DIR="/mnt/sd/roms/bios"
+fi
+
+# Rotacao: painel interno DSI-1 (fbcon=rotate:3) usa 1 (90 CCW); HDMI/USB-DP usa 0
+VIDEO_ROT="0"
+if grep -q "fbcon=rotate:3" /proc/cmdline 2>/dev/null; then
+	VIDEO_ROT="1"
+fi
+
+{
+	echo "BIOS_DIR=$BIOS_DIR"
+	echo "VIDEO_ROT=$VIDEO_ROT"
+} >> "$LOG"
+
+# Modo 1: PICO-8 nativo (cai automaticamente para fake08_libretro.so se ausente)
+if [ "$CORE_SPEC" = "native:pico8" ]; then
+	PICO8_BIN=""
+	if [ -x /mnt/sd/bios/pico8/pico8_64 ]; then
+		PICO8_BIN="/mnt/sd/bios/pico8/pico8_64"
+	elif [ -x /mnt/sd/roms/pico8/pico8_64 ]; then
+		PICO8_BIN="/mnt/sd/roms/pico8/pico8_64"
+	fi
+	if [ -n "$PICO8_BIN" ]; then
+		echo "EXEC=native:pico8 ($PICO8_BIN)" >> "$LOG"
+		SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
+			"$PICO8_BIN" -run "$ROM_PATH" >> "$LOG" 2>&1
+		rc=$?
+		sync
+		echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+		exit "$rc"
+	fi
+	echo "AVISO: pico8_64 ausente; usando fallback fake08_libretro.so" >> "$LOG"
+	CORE_SPEC="fake08_libretro.so"
+fi
+
+# Modo 2: PPSSPP standalone (prioriza override libretro em /mnt/sd/cores se existir)
+if [ "$CORE_SPEC" = "standalone:ppsspp" ]; then
+	if [ -f /mnt/sd/cores/ppsspp_libretro.so ]; then
+		echo "AVISO: usando override /mnt/sd/cores/ppsspp_libretro.so" >> "$LOG"
+		CORE_SPEC="ppsspp_libretro.so"
+	elif [ -x /stock/usr/bin/ppsspp ]; then
+		PSP_DIR="/data/config/ppsspp/PSP/SYSTEM"
+		PSP_INI="$PSP_DIR/ppsspp.ini"
+		mkdir -p "$PSP_DIR" 2>/dev/null || true
+		if [ ! -f "$PSP_INI" ]; then
+			PSP_ROT="1"
+			if [ "$VIDEO_ROT" = "1" ]; then
+				PSP_ROT="2"
+			fi
+			cat > "$PSP_INI" <<EOF
+[Graphics]
+DisplayRotation = $PSP_ROT
+FullScreen = True
+VSyncInterval = True
+FrameSkip = 0
+InternalResolution = 2
+
+[Sound]
+Enable = True
+
+[Control]
+IgnoreWindowsKey = True
+EOF
+		fi
+		echo "EXEC=standalone:ppsspp (/stock/usr/bin/ppsspp)" >> "$LOG"
+		SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0 \
+			/stock/usr/bin/ppsspp --fullscreen "$ROM_PATH" >> "$LOG" 2>&1
+		rc=$?
+		sync
+		echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+		exit "$rc"
+	else
+		fail "PPSSPP ausente em /stock" 14
+	fi
+fi
+
+# Modo 3: RetroArch + core libretro
+RA_BIN="/stock/usr/bin/retroarch"
+[ -x "$RA_BIN" ] || fail "RetroArch ausente em /stock/usr/bin/retroarch" 12
+
+CORE_PATH=""
+if [ -f "/mnt/sd/cores/$CORE_SPEC" ]; then
+	CORE_PATH="/mnt/sd/cores/$CORE_SPEC"
+elif [ -f "/stock/usr/lib/libretro/$CORE_SPEC" ]; then
+	CORE_PATH="/stock/usr/lib/libretro/$CORE_SPEC"
+else
+	fail "Core ausente: $CORE_SPEC" 13
+fi
+
+RA_CFG="/data/retroarch/retroarch.cfg"
+if [ ! -f "$RA_CFG" ]; then
+	cat > "$RA_CFG" <<'EOF'
+# UltraOS 0.3 - Configuracao base do RetroArch (editavel pelo usuario)
+config_save_on_exit = "true"
+menu_driver = "ozone"
+ozone_menu_color_theme = "1"
+EOF
+fi
+
+RA_HC="false"
+if [ "$RA_HARDCORE" = "1" ]; then
+	RA_HC="true"
+fi
+
+RA_OVR="/tmp/ultraos-ra-override.cfg"
+cat > "$RA_OVR" <<EOF
+# UltraOS 0.3 - Override de sessao (gerado automaticamente)
+video_driver = "gl"
+video_context_driver = "kms"
+video_fullscreen = "true"
+video_vsync = "true"
+video_rotation = "$VIDEO_ROT"
+video_allow_rotate = "true"
+aspect_ratio_index = "22"
+video_smooth = "false"
+
+menu_driver = "ozone"
+ozone_menu_color_theme = "1"
+menu_scale_factor = "1.500000"
+menu_swap_ok_cancel_buttons = "false"
+quit_press_twice = "false"
+menu_show_load_content_animation = "false"
+
+audio_driver = "alsa"
+audio_device = "plughw:0,0"
+audio_out_rate = "48000"
+audio_sync = "true"
+audio_enable = "true"
+
+input_driver = "linuxraw"
+input_joypad_driver = "linuxraw"
+input_autodetect_enable = "false"
+input_player1_joypad_index = "0"
+input_player1_analog_dpad_mode = "$ANALOG_DPAD"
+input_player1_b_btn = "0"
+input_player1_a_btn = "1"
+input_player1_x_btn = "2"
+input_player1_y_btn = "3"
+input_player1_l_btn = "4"
+input_player1_r_btn = "5"
+input_player1_l2_btn = "6"
+input_player1_r2_btn = "7"
+input_player1_select_btn = "8"
+input_player1_start_btn = "9"
+input_player1_l3_btn = "11"
+input_player1_up_btn = "12"
+input_player1_down_btn = "13"
+input_player1_left_btn = "14"
+input_player1_right_btn = "15"
+input_player1_l_x_minus_axis = "-0"
+input_player1_l_x_plus_axis = "+0"
+input_player1_l_y_minus_axis = "-1"
+input_player1_l_y_plus_axis = "+1"
+
+input_enable_hotkey_btn = "10"
+input_exit_emulator_btn = "9"
+input_menu_toggle_btn = "2"
+input_save_state_btn = "5"
+input_load_state_btn = "4"
+input_state_slot_increase_btn = "15"
+input_state_slot_decrease_btn = "14"
+input_toggle_fast_forward_btn = "7"
+input_reset_btn = "0"
+input_fps_toggle_btn = "3"
+input_screenshot_btn = "6"
+
+system_directory = "$BIOS_DIR"
+savefile_directory = "/mnt/sd/saves"
+savestate_directory = "/mnt/sd/states"
+screenshot_directory = "/mnt/sd/screenshots"
+rgui_config_directory = "/data/retroarch/config"
+core_options_path = "/data/retroarch/retroarch-core-options.cfg"
+libretro_directory = "/stock/usr/lib/libretro"
+libretro_info_path = "/stock/usr/lib/libretro"
+assets_directory = "/stock/usr/share/retroarch-assets"
+video_shader_dir = "/stock/usr/share/glsl-shaders"
+sort_savefiles_enable = "true"
+sort_savestates_enable = "true"
+cheevos_hardcore_mode_enable = "$RA_HC"
+EOF
+
+echo "EXEC=$RA_BIN -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
+"$RA_BIN" -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
+rc=$?
+sync
+echo "ULTRAOS_EXIT=$rc" >> "$LOG"
+exit "$rc"

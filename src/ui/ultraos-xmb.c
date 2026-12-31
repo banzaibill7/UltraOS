@@ -1,12 +1,13 @@
 /*
- * UltraOS 0.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.3 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
+ *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores selecionaveis)
  *   - Fontes anti-aliased PT-BR geradas por tools/build/gen-font-header.py
  *   - 2 ondas assincronas estilo PSP (#4adede + #ff9f43->#9b6bff) configuraveis
  *   - Audio nativo ALSA direto para DAC ESS ES9018K2M com SFX estilo PS5
- *   - Deep Sleep real com restauracao de volume do DAC e cooldown de KEY_POWER
+ *   - Deep Sleep real (inclusive em jogo) com restauracao de volume do DAC
  *   - Persistencia atomica em /data/ultraos.cfg e /data/favorites.txt
  *   - Tela integrada de Diagnostico & Controles (evdev + mira TMR)
  */
@@ -35,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,7 +50,7 @@
 #define RGB(r, g, b) (0xFF000000u | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
 #define RGBA(r, g, b, a) (((uint32_t)(a) << 24) | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
 
-#define MAX_FILES 256
+#define MAX_FILES 1024
 #define MAX_FAVS  256
 #define MAX_NAME  96
 
@@ -103,37 +105,58 @@ static const char *BTN_LABELS[B_COUNT] = {
 typedef struct {
     const char *name;
     const char *dir;
+    const char *dir_alt1;
+    const char *dir_alt2;
     const char *badge;
     const char *meta;
-    const char *core_hint;
+    const char *core_primary;
+    const char *core_primary_label;
+    const char *core_alt;
+    const char *core_alt_label;
     uint32_t accent;
     int is_pico8;
+    int is_cd;
+    int analog_dpad;
+    int active_core;
     int count;
+    char resolved_dir[48];
 } platform_t;
 
 static platform_t g_platforms[] = {
-    { "Dreamcast",        "dreamcast",     "DC",  "60 FPS · 1600×1440", "Flycast",      RGB(74, 222, 222),  0, 0 },
-    { "Sega Saturn",      "saturn",        "SAT", "60 FPS · 1600×1440", "YabaSanshiro", RGB(74, 222, 222),  0, 0 },
-    { "Nintendo 64",      "n64",           "N64", "60 FPS · 1600×1440", "Mupen64Plus",  RGB(255, 159, 67),  0, 0 },
-    { "PlayStation",      "psx",           "PS1", "60 FPS · 1600×1440", "DuckStation",  RGB(155, 107, 255), 0, 0 },
-    { "PSP",              "psp",           "PSP", "60 FPS · 1600×1440", "PPSSPP",       RGB(74, 222, 222),  0, 0 },
-    { "Nintendo DS",      "nds",           "NDS", "60 FPS · 1600×1440", "melonDS",      RGB(110, 247, 178), 0, 0 },
-    { "PICO-8",           "pico8",         "P8",  "60 FPS · 128×128",   "PICO-8 Nativo",RGB(244, 114, 182), 1, 0 },
-    { "Game Boy Advance", "gba",           "GBA", "60 FPS · 240×160",   "mGBA",         RGB(155, 107, 255), 0, 0 },
-    { "SNES",             "snes",          "SFC", "60 FPS · 256×224",   "Snes9x",       RGB(167, 139, 250), 0, 0 },
-    { "Mega Drive",       "megadrive",     "MD",  "60 FPS · 320×224",   "Genesis Plus", RGB(255, 159, 67),  0, 0 },
-    { "Sega CD",          "segacd",        "SCD", "60 FPS · 320×224",   "Genesis Plus", RGB(74, 222, 222),  0, 0 },
-    { "Sega 32X",         "sega32x",       "32X", "60 FPS · 320×224",   "PicoDrive",    RGB(244, 114, 182), 0, 0 },
-    { "Arcade (FBNeo)",   "fbneo",         "ARC", "60 FPS · ARCADE",    "FBNeo",        RGB(250, 204, 21),  0, 0 },
-    { "Neo Geo",          "neogeo",        "NEO", "60 FPS · 320×224",   "FBNeo",        RGB(251, 146, 60),  0, 0 },
-    { "PC Engine",        "pcengine",      "PCE", "60 FPS · 256×240",   "Beetle PCE",   RGB(110, 247, 178), 0, 0 },
-    { "NES",              "nes",           "NES", "60 FPS · 256×240",   "FCEUmm",       RGB(248, 113, 113), 0, 0 },
-    { "Master System",    "mastersystem",  "SMS", "60 FPS · 256×192",   "Genesis Plus", RGB(56, 189, 248),  0, 0 },
-    { "Game Boy Color",   "gbc",           "GBC", "60 FPS · 160×144",   "Gambatte",     RGB(163, 230, 53),  0, 0 },
-    { "Game Boy",         "gb",            "GB",  "60 FPS · 160×144",   "Gambatte",     RGB(110, 247, 178), 0, 0 },
-    { "Game Gear",        "gamegear",      "GG",  "60 FPS · 160×144",   "Genesis Plus", RGB(52, 211, 153),  0, 0 },
+    { "Dreamcast",        "dreamcast",    "dc",         NULL,          "DC",  "60 FPS · 1600×1440", "flycast_libretro.so",         "Flycast",          "flycast2021_libretro.so",  "Flycast 2021",  RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
+    { "Sega Saturn",      "saturn",       "segasaturn", NULL,          "SAT", "60 FPS · 1600×1440", "yabasanshiro_libretro.so",    "YabaSanshiro",     NULL,                       NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
+    { "Nintendo 64",      "n64",          NULL,         NULL,          "N64", "60 FPS · 1600×1440", "mupen64plus_next_libretro.so","Mupen64Plus-Next", "parallel_n64_libretro.so", "ParaLLEl N64",  RGB(255, 159, 67),  0, 0, 0, 0, 0, "" },
+    { "PlayStation",      "psx",          "ps1",        "playstation", "PS1", "60 FPS · 1600×1440", "pcsx_rearmed_libretro.so",    "PCSX-ReARMed",     "swanstation_libretro.so",  "SwanStation",   RGB(155, 107, 255), 0, 1, 0, 0, 0, "" },
+    { "PSP",              "psp",          NULL,         NULL,          "PSP", "60 FPS · 1600×1440", "standalone:ppsspp",           "PPSSPP",           NULL,                       NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
+    { "Nintendo DS",      "nds",          NULL,         NULL,          "NDS", "60 FPS · 1600×1440", "melondsds_libretro.so",       "melonDS DS",       "melonds_libretro.so",      "melonDS",       RGB(110, 247, 178), 0, 0, 0, 0, 0, "" },
+    { "PICO-8",           "pico8",        "pico-8",     NULL,          "P8",  "60 FPS · 128×128",   "fake08_libretro.so",          "Fake-08",          "native:pico8",             "PICO-8 Nativo", RGB(244, 114, 182), 1, 0, 1, 0, 0, "" },
+    { "Game Boy Advance", "gba",          NULL,         NULL,          "GBA", "60 FPS · 240×160",   "mgba_libretro.so",            "mGBA",             "gpsp_libretro.so",         "gpSP",          RGB(155, 107, 255), 0, 0, 1, 0, 0, "" },
+    { "SNES",             "snes",         "sfc",        NULL,          "SFC", "60 FPS · 256×224",   "snes9x_libretro.so",          "Snes9x",           "bsnes_libretro.so",        "bsnes",         RGB(167, 139, 250), 0, 0, 1, 0, 0, "" },
+    { "Mega Drive",       "megadrive",    "genesis",    "md",          "MD",  "60 FPS · 320×224",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "picodrive_libretro.so",    "PicoDrive",     RGB(255, 159, 67),  0, 0, 1, 0, 0, "" },
+    { "Sega CD",          "segacd",       "megacd",     NULL,          "SCD", "60 FPS · 320×224",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "picodrive_libretro.so",    "PicoDrive",     RGB(74, 222, 222),  0, 1, 1, 0, 0, "" },
+    { "Sega 32X",         "sega32x",      "32x",        NULL,          "32X", "60 FPS · 320×224",   "picodrive_libretro.so",       "PicoDrive",        NULL,                       NULL,            RGB(244, 114, 182), 0, 0, 1, 0, 0, "" },
+    { "Arcade (FBNeo)",   "fbneo",        "arcade",     "mame",        "ARC", "60 FPS · ARCADE",    "fbneo_libretro.so",           "FBNeo",            "mame2003_plus_libretro.so","MAME 2003+",    RGB(250, 204, 21),  0, 0, 1, 0, 0, "" },
+    { "Neo Geo",          "neogeo",       NULL,         NULL,          "NEO", "60 FPS · 320×224",   "fbneo_libretro.so",           "FBNeo",            "geolith_libretro.so",      "Geolith",       RGB(251, 146, 60),  0, 0, 1, 0, 0, "" },
+    { "PC Engine",        "pcengine",     "pce",        "tg16",        "PCE", "60 FPS · 256×240",   "beetle_pce_fast_libretro.so", "Beetle PCE Fast",  "beetle_pce_libretro.so",   "Beetle PCE",    RGB(110, 247, 178), 0, 1, 1, 0, 0, "" },
+    { "NES",              "nes",          "fc",         NULL,          "NES", "60 FPS · 256×240",   "fceumm_libretro.so",          "FCEUmm",           "nestopia_libretro.so",     "Nestopia",      RGB(248, 113, 113), 0, 0, 1, 0, 0, "" },
+    { "Master System",    "mastersystem", "sms",        NULL,          "SMS", "60 FPS · 256×192",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "smsplus_libretro.so",      "SMS Plus",      RGB(56, 189, 248),  0, 0, 1, 0, 0, "" },
+    { "Game Boy Color",   "gbc",          NULL,         NULL,          "GBC", "60 FPS · 160×144",   "gambatte_libretro.so",        "Gambatte",         "sameboy_libretro.so",      "SameBoy",       RGB(163, 230, 53),  0, 0, 1, 0, 0, "" },
+    { "Game Boy",         "gb",           NULL,         NULL,          "GB",  "60 FPS · 160×144",   "gambatte_libretro.so",        "Gambatte",         "sameboy_libretro.so",      "SameBoy",       RGB(110, 247, 178), 0, 0, 1, 0, 0, "" },
+    { "Game Gear",        "gamegear",     "gg",         NULL,          "GG",  "60 FPS · 160×144",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "gearsystem_libretro.so",   "Gearsystem",    RGB(52, 211, 153),  0, 0, 1, 0, 0, "" },
 };
 #define PLATFORM_COUNT ((int)(sizeof(g_platforms) / sizeof(g_platforms[0])))
+
+static const char *active_core_spec(const platform_t *p) {
+    return (p->active_core && p->core_alt) ? p->core_alt : p->core_primary;
+}
+
+static const char *active_core_label(const platform_t *p) {
+    return (p->active_core && p->core_alt_label) ? p->core_alt_label : p->core_primary_label;
+}
+
+static const char *platform_dir_name(const platform_t *p) {
+    return p->resolved_dir[0] ? p->resolved_dir : p->dir;
+}
 
 typedef struct {
     int brightness_pct; /* 10..100 */
@@ -168,6 +191,7 @@ typedef struct {
     int scroll[CAT_COUNT];
     int rom_sel;
     int rom_scroll;
+    char rom_subpath[256];
     int quick_sel;
 
     config_t cfg;
@@ -183,11 +207,18 @@ typedef struct {
     char favs[MAX_FAVS][140];
     int fav_count;
 
+    int pending_launch;
+    int launch_plat_idx;
+    char launch_rom_path[512];
+    char launch_rom_name[MAX_NAME];
+
     int temp_mc;
     int bat_pct;
     char bat_status[24];
     char emmc_wr[32];
     char stock_status[24];
+    char ra_stock_status[24];
+    char last_launch[96];
     char data_fs[48];
     char audio_info[96];
     char clock_str[16];
@@ -852,6 +883,7 @@ static void load_config(app_t *st) {
     st->cfg.wave_mode = 2;
     st->cfg.perf_mode = 0;
     st->cfg.ra_mode = 0;
+    for (int i = 0; i < PLATFORM_COUNT; i++) g_platforms[i].active_core = 0;
 
     if (st->offline_mock) return;
 
@@ -869,6 +901,15 @@ static void load_config(app_t *st) {
         else if (strcmp(line, "wave_mode") == 0) st->cfg.wave_mode = v;
         else if (strcmp(line, "perf_mode") == 0) st->cfg.perf_mode = v;
         else if (strcmp(line, "ra_mode") == 0) st->cfg.ra_mode = v;
+        else if (strncmp(line, "core_", 5) == 0) {
+            const char *sys = line + 5;
+            for (int i = 0; i < PLATFORM_COUNT; i++) {
+                if (strcmp(sys, g_platforms[i].dir) == 0) {
+                    g_platforms[i].active_core = (v && g_platforms[i].core_alt) ? 1 : 0;
+                    break;
+                }
+            }
+        }
     }
     fclose(fp);
 
@@ -887,14 +928,22 @@ static void save_config(app_t *st) {
     const char *tmp = "/data/ultraos.cfg.tmp";
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf),
-                     "brightness_pct=%d\nvolume_pct=%d\nsfx_mode=%d\n"
-                     "wave_mode=%d\nperf_mode=%d\nra_mode=%d\n",
-                     st->cfg.brightness_pct, st->cfg.volume_pct,
-                     st->cfg.sfx_mode, st->cfg.wave_mode,
-                     st->cfg.perf_mode, st->cfg.ra_mode);
-    if (write(fd, buf, (size_t)n) == n) {
+    char buf[1024];
+    int off = snprintf(buf, sizeof(buf),
+                       "brightness_pct=%d\nvolume_pct=%d\nsfx_mode=%d\n"
+                       "wave_mode=%d\nperf_mode=%d\nra_mode=%d\n",
+                       st->cfg.brightness_pct, st->cfg.volume_pct,
+                       st->cfg.sfx_mode, st->cfg.wave_mode,
+                       st->cfg.perf_mode, st->cfg.ra_mode);
+    if (off < 0) off = 0;
+    for (int i = 0; i < PLATFORM_COUNT && (size_t)off + 32 < sizeof(buf); i++) {
+        if (g_platforms[i].core_alt) {
+            int n = snprintf(buf + off, sizeof(buf) - (size_t)off,
+                             "core_%s=%d\n", g_platforms[i].dir, g_platforms[i].active_core ? 1 : 0);
+            if (n > 0 && (size_t)(off + n) < sizeof(buf)) off += n;
+        }
+    }
+    if (write(fd, buf, (size_t)off) == off) {
         fsync(fd);
         close(fd);
         rename(tmp, "/data/ultraos.cfg");
@@ -973,13 +1022,34 @@ static int has_ext_ci(const char *name, const char *ext) {
     return strcasecmp(name + nl - el, ext) == 0;
 }
 
+static int is_state_file(const char *name) {
+    if (has_ext_ci(name, ".state")) return 1;
+    const char *dot = strrchr(name, '.');
+    if (dot && strncasecmp(dot, ".state", 6) == 0 && dot[6] != '\0') {
+        const char *p = dot + 6;
+        while (*p && isdigit((unsigned char)*p)) p++;
+        if (*p == '\0') return 1;
+    }
+    return 0;
+}
+
 static int cmp_file_item(const void *a, const void *b) {
     const file_item_t *fa = (const file_item_t *)a;
     const file_item_t *fb = (const file_item_t *)b;
+    if (fa->is_dir != fb->is_dir) return fb->is_dir - fa->is_dir;
     return strcasecmp(fa->name, fb->name);
 }
 
-static int is_valid_rom(const char *name, int is_pico8) {
+static int is_ignored_rom_dir(const char *nm) {
+    return (nm[0] == '.' ||
+            strcasecmp(nm, "images") == 0 ||
+            strcasecmp(nm, "manuals") == 0 ||
+            strcasecmp(nm, "videos") == 0 ||
+            strcasecmp(nm, "media") == 0 ||
+            strcasecmp(nm, "bios") == 0);
+}
+
+static int is_valid_rom(const char *name, int is_pico8, int is_cd, int has_cd_desc) {
     if (name[0] == '.') return 0;
     if (is_pico8) {
         return has_ext_ci(name, ".p8") || has_ext_ci(name, ".p8.png");
@@ -989,14 +1059,70 @@ static int is_valid_rom(const char *name, int is_pico8) {
         has_ext_ci(name, ".md")  || has_ext_ci(name, ".png") ||
         has_ext_ci(name, ".jpg") || has_ext_ci(name, ".jpeg") ||
         has_ext_ci(name, ".srm") || has_ext_ci(name, ".sav") ||
-        has_ext_ci(name, ".state") || has_ext_ci(name, ".mp4")) {
+        is_state_file(name)      || has_ext_ci(name, ".mp4") ||
+        has_ext_ci(name, ".cfg") || has_ext_ci(name, ".ini") ||
+        has_ext_ci(name, ".pdf") || has_ext_ci(name, ".nfo") ||
+        has_ext_ci(name, ".db")  || has_ext_ci(name, ".lpl") ||
+        has_ext_ci(name, ".sbi") || has_ext_ci(name, ".sub") ||
+        has_ext_ci(name, ".ccd")) {
+        return 0;
+    }
+    if (is_cd && has_cd_desc &&
+        (has_ext_ci(name, ".bin") || has_ext_ci(name, ".img"))) {
         return 0;
     }
     return 1;
 }
 
+static int scan_rom_dir(const char *path, int is_pico8, int is_cd, file_item_t *out, int max_out) {
+    DIR *d = opendir(path);
+    if (!d) return 0;
+
+    int has_cd_desc = 0;
+    struct dirent *ent;
+    if (is_cd) {
+        while ((ent = readdir(d)) != NULL) {
+            const char *nm = ent->d_name;
+            if (nm[0] == '.') continue;
+            if (has_ext_ci(nm, ".cue") || has_ext_ci(nm, ".gdi") ||
+                has_ext_ci(nm, ".chd") || has_ext_ci(nm, ".m3u")) {
+                has_cd_desc = 1;
+                break;
+            }
+        }
+        rewinddir(d);
+    }
+
+    int n = 0;
+    while ((ent = readdir(d)) != NULL && n < max_out) {
+        const char *nm = ent->d_name;
+        if (nm[0] == '.') continue;
+
+        char full[768];
+        int written = snprintf(full, sizeof(full), "%s/%s", path, nm);
+        if (written < 0 || (size_t)written >= sizeof(full)) continue;
+
+        struct stat stbuf;
+        int is_d = 0;
+        if (stat(full, &stbuf) == 0 && S_ISDIR(stbuf.st_mode)) {
+            if (is_ignored_rom_dir(nm)) continue;
+            is_d = 1;
+        } else {
+            if (!is_valid_rom(nm, is_pico8, is_cd, has_cd_desc)) continue;
+        }
+
+        copy_str(out[n].name, sizeof(out[n].name), nm);
+        out[n].is_dir = is_d;
+        out[n].is_action = 0;
+        n++;
+    }
+    closedir(d);
+    if (n > 1) qsort(out, (size_t)n, sizeof(file_item_t), cmp_file_item);
+    return n;
+}
+
 static int scan_folder(const char *path, file_item_t *out, int max_out, int mode) {
-    /* mode: 0=roms, 1=pico8, 2=ports, 3=music */
+    /* mode: 2=ports, 3=music */
     DIR *d = opendir(path);
     if (!d) return 0;
     int n = 0;
@@ -1004,11 +1130,7 @@ static int scan_folder(const char *path, file_item_t *out, int max_out, int mode
     while ((ent = readdir(d)) != NULL && n < max_out) {
         const char *nm = ent->d_name;
         if (nm[0] == '.') continue;
-        if (mode <= 1) {
-            if (strcmp(nm, "images") == 0 || strcmp(nm, "manuals") == 0 ||
-                strcmp(nm, "videos") == 0 || strcmp(nm, "media") == 0) continue;
-            if (!is_valid_rom(nm, mode == 1)) continue;
-        } else if (mode == 2) {
+        if (mode == 2) {
             if (!has_ext_ci(nm, ".sh")) {
                 char sub[512];
                 snprintf(sub, sizeof(sub), "%s/%s", path, nm);
@@ -1034,7 +1156,10 @@ static int scan_folder(const char *path, file_item_t *out, int max_out, int mode
 
 static void scan_all_media(app_t *st) {
     if (st->offline_mock) {
-        for (int i = 0; i < PLATFORM_COUNT; i++) g_platforms[i].count = 0;
+        for (int i = 0; i < PLATFORM_COUNT; i++) {
+            g_platforms[i].count = 0;
+            copy_str(g_platforms[i].resolved_dir, sizeof(g_platforms[i].resolved_dir), g_platforms[i].dir);
+        }
         g_platforms[0].count = 14;
         g_platforms[1].count = 23;
         g_platforms[2].count = 18;
@@ -1045,7 +1170,7 @@ static void scan_all_media(app_t *st) {
         g_platforms[7].count = 65;
         g_platforms[8].count = 88;
         st->port_count = 1;
-        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (chega na fase 0.3)");
+        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (chega na fase 0.4)");
         st->port_files[0].is_action = 1;
         st->music_count = 1;
         copy_str(st->music_files[0].name, MAX_NAME, "Testar DAC ESS ES9018K2M");
@@ -1053,19 +1178,37 @@ static void scan_all_media(app_t *st) {
         return;
     }
 
+    static file_item_t tmp[MAX_FILES];
     char path[256];
-    file_item_t tmp[MAX_FILES];
     for (int i = 0; i < PLATFORM_COUNT; i++) {
-        snprintf(path, sizeof(path), "/mnt/sd/roms/%s", g_platforms[i].dir);
-        int cnt = scan_folder(path, tmp, MAX_FILES, g_platforms[i].is_pico8 ? 1 : 0);
-        if (cnt == 0 && strcmp(g_platforms[i].dir, "megadrive") == 0) {
-            cnt = scan_folder("/mnt/sd/roms/genesis", tmp, MAX_FILES, 0);
+        platform_t *p = &g_platforms[i];
+        const char *cands[3] = { p->dir, p->dir_alt1, p->dir_alt2 };
+        const char *chosen = p->dir;
+        int chosen_cnt = 0;
+        int found_dir = 0;
+        for (int c = 0; c < 3; c++) {
+            if (!cands[c]) continue;
+            snprintf(path, sizeof(path), "/mnt/sd/roms/%s", cands[c]);
+            struct stat stbuf;
+            if (stat(path, &stbuf) != 0 || !S_ISDIR(stbuf.st_mode)) continue;
+            int cnt = scan_rom_dir(path, p->is_pico8, p->is_cd, tmp, MAX_FILES);
+            if (!found_dir) {
+                chosen = cands[c];
+                chosen_cnt = cnt;
+                found_dir = 1;
+            }
+            if (cnt > 0) {
+                chosen = cands[c];
+                chosen_cnt = cnt;
+                break;
+            }
         }
-        g_platforms[i].count = cnt;
+        copy_str(p->resolved_dir, sizeof(p->resolved_dir), chosen);
+        p->count = chosen_cnt;
     }
 
     st->port_count = 1;
-    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase 0.3)");
+    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase 0.4)");
     st->port_files[0].is_action = 1;
     int pc = scan_folder("/mnt/sd/ports", st->port_files + 1, MAX_FILES - 1, 2);
     st->port_count += pc;
@@ -1077,15 +1220,21 @@ static void scan_all_media(app_t *st) {
     st->music_count += mc;
 }
 
-static void open_platform_roms(app_t *st, int p_idx) {
+static void open_platform_roms(app_t *st, int p_idx, int reset_sub) {
     if (st->offline_mock) return;
-    char path[256];
-    snprintf(path, sizeof(path), "/mnt/sd/roms/%s", g_platforms[p_idx].dir);
-    st->rom_count = scan_folder(path, st->rom_files, MAX_FILES, g_platforms[p_idx].is_pico8 ? 1 : 0);
-    if (st->rom_count == 0 && strcmp(g_platforms[p_idx].dir, "megadrive") == 0) {
-        st->rom_count = scan_folder("/mnt/sd/roms/genesis", st->rom_files, MAX_FILES, 0);
+    platform_t *p = &g_platforms[p_idx];
+    if (reset_sub) st->rom_subpath[0] = '\0';
+
+    char path[512];
+    if (st->rom_subpath[0]) {
+        snprintf(path, sizeof(path), "/mnt/sd/roms/%s/%s", platform_dir_name(p), st->rom_subpath);
+    } else {
+        snprintf(path, sizeof(path), "/mnt/sd/roms/%s", platform_dir_name(p));
     }
-    g_platforms[p_idx].count = st->rom_count;
+    st->rom_count = scan_rom_dir(path, p->is_pico8, p->is_cd, st->rom_files, MAX_FILES);
+    if (!st->rom_subpath[0]) {
+        p->count = st->rom_count;
+    }
     st->rom_sel = 0;
     st->rom_scroll = 0;
     st->view = VIEW_ROMS;
@@ -1095,6 +1244,9 @@ static void open_platform_roms(app_t *st, int p_idx) {
 
 static void refresh_telemetry(app_t *st) {
     ultraos_audio_get_info(st->audio_info, sizeof(st->audio_info));
+    if (!st->last_launch[0]) {
+        copy_str(st->last_launch, sizeof(st->last_launch), "Nenhum jogo aberto");
+    }
 
     if (st->offline_mock) {
         st->temp_mc = 34200;
@@ -1102,6 +1254,7 @@ static void refresh_telemetry(app_t *st) {
         copy_str(st->bat_status, sizeof(st->bat_status), "Discharging");
         copy_str(st->emmc_wr, sizeof(st->emmc_wr), "0");
         copy_str(st->stock_status, sizeof(st->stock_status), "RO MOUNTED");
+        copy_str(st->ra_stock_status, sizeof(st->ra_stock_status), "OK");
         copy_str(st->data_fs, sizeof(st->data_fs), "vfat (/boot/ultraos-data)");
         copy_str(st->clock_str, sizeof(st->clock_str), "19:42");
         st->max_backlight = 255;
@@ -1141,6 +1294,8 @@ static void refresh_telemetry(app_t *st) {
     }
     copy_str(st->stock_status, sizeof(st->stock_status),
              (access("/stock/etc/os-release", R_OK) == 0) ? "RO MOUNTED" : "ABSENT");
+    copy_str(st->ra_stock_status, sizeof(st->ra_stock_status),
+             (access("/stock/usr/bin/retroarch", X_OK) == 0) ? "OK" : "AUSENTE");
 
     if (read_text_file("/sys/class/backlight/backlight/max_brightness", buf, sizeof(buf)) == 0) {
         int m = atoi(buf);
@@ -1223,9 +1378,9 @@ static void draw_psp_waves(uint32_t *dst, double t, int wave_mode, float boost) 
 }
 
 static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float peak) {
-    /* Modulo 1: Texto gravado ULTRAOS + carimbo 0.2 */
+    /* Modulo 1: Texto gravado ULTRAOS + carimbo 0.3 */
     draw_utf8_centered(dst, &UF_XL, 46, 36, 326, 56, "ULTRAOS", RGB(22, 26, 33));
-    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "0.2 · GKD ULTRA", RGB(42, 48, 56));
+    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "0.3 · GKD ULTRA", RGB(42, 48, 56));
 
     /* Modulo 2: Barra espectral LED de 8 segmentos */
     const uint32_t spec[8] = {
@@ -1465,31 +1620,42 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
 
     if (st->view == VIEW_ROMS) {
         const platform_t *p = &g_platforms[st->cat == CAT_JOGOS ? st->sel[CAT_JOGOS] : 0];
+        const char *pdir = platform_dir_name(p);
         if (st->rom_count == 0) {
             draw_list_row(dst, lx, ly, lw, rh, "Pasta vazia no microSD", "0", 1, p->accent);
-            char hint[128];
-            snprintf(hint, sizeof(hint), "Copie arquivos em /roms/%s/", p->dir);
-            draw_utf8(dst, &UF_MD, lx + 34, ly + 140, hint, RGB(164, 178, 194));
+            char hint[384];
+            if (st->rom_subpath[0]) snprintf(hint, sizeof(hint), "Pasta: /roms/%s/%s/", pdir, st->rom_subpath);
+            else snprintf(hint, sizeof(hint), "Copie arquivos em /roms/%s/", pdir);
+            draw_utf8_ellipsis(dst, &UF_MD, lx + 34, ly + 140, lw - 68, hint, RGB(164, 178, 194));
         } else {
             for (int vi = 0; vi < visible; vi++) {
                 int idx = st->rom_scroll + vi;
                 if (idx >= st->rom_count) break;
-                int fav = is_favorite(st, p->dir, st->rom_files[idx].name);
+                const file_item_t *it = &st->rom_files[idx];
+                int fav = (!it->is_dir) && is_favorite(st, p->dir, it->name);
+                const char *badge = it->is_dir ? "DIR" : (fav ? "★ FAV" : p->badge);
+                uint32_t bcol = (it->is_dir || fav) ? RGB(250, 204, 21) : p->accent;
                 draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
-                              st->rom_files[idx].name, fav ? "★ FAV" : p->badge,
-                              (idx == st->rom_sel), fav ? RGB(250, 204, 21) : p->accent);
+                              it->name, badge, (idx == st->rom_sel), bcol);
             }
         }
         draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, p->name, RGB(240, 246, 252));
-        char sub[96];
-        snprintf(sub, sizeof(sub), "%d arquivo(s) · /roms/%s/", st->rom_count, p->dir);
+        char sub[384];
+        if (st->rom_subpath[0]) {
+            snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/%s/", st->rom_count, pdir, st->rom_subpath);
+        } else {
+            snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", st->rom_count, pdir);
+        }
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
-        char oled[96];
-        snprintf(oled, sizeof(oled), "%s · %s", p->core_hint, p->meta);
+        char oled[128];
+        snprintf(oled, sizeof(oled), "%s · %s", active_core_label(p), p->meta);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
-        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "RetroAchievements: Aguardando Wi-Fi (0.3)", RGB(174, 186, 202));
-        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, 0);
+        draw_utf8_ellipsis(dst, &UF_SM, rx + 40, ry + 668, rw - 80,
+                           p->core_alt ? "Y: Trocar core · MENU+STA Sair · MENU+X Menu"
+                                       : "MENU+STA Sair · MENU+X Menu · MENU+R1/L1 Save",
+                           RGB(174, 186, 202));
+        draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, st->rom_count > 0 ? 14 : 0);
         return;
     }
 
@@ -1508,16 +1674,18 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         }
         const platform_t *p = &g_platforms[cur_sel];
         draw_utf8_ellipsis(dst, &UF_LG, rx + 36, ry + 32, rw - 72, p->name, RGB(240, 246, 252));
-        char sub[96];
-        snprintf(sub, sizeof(sub), "%d jogo(s) encontrados · /roms/%s/", p->count, p->dir);
+        char sub[128];
+        snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", p->count, platform_dir_name(p));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, p->badge, sub, p->accent);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
-        char oled[96];
-        snprintf(oled, sizeof(oled), "%s · %s", p->badge, p->meta);
+        char oled[128];
+        snprintf(oled, sizeof(oled), "%s · %s", active_core_label(p), p->meta);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
-        draw_utf8(dst, &UF_SM, rx + 40, ry + 668,
-                  p->is_pico8 ? "PICO-8 integrado em Jogos · .p8 / .p8.png" : "RetroAchievements: 0/0 (Wi-Fi em 0.3)",
-                  RGB(174, 186, 202));
+        draw_utf8_ellipsis(dst, &UF_SM, rx + 40, ry + 668, rw - 80,
+                           p->is_pico8 ? "PICO-8 integrado em Jogos · .p8 / .p8.png"
+                                       : (p->core_alt ? "Core trocável [Y] · Wi-Fi/RA em 0.4"
+                                                      : "RetroAchievements online em 0.4"),
+                           RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, p->count > 0 ? 12 : 4);
     } else if (st->cat == CAT_PORTS) {
         int cur_sel = st->sel[CAT_PORTS];
@@ -1532,7 +1700,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "Ports & PortMaster", RGB(240, 246, 252));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
-        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM 0.3", RGB(110, 247, 178));
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM 0.4", RGB(110, 247, 178));
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Itens detectados no cartão:", RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->port_count > 1) ? 14 : 6);
     } else if (st->cat == CAT_MUSICA) {
@@ -1550,7 +1718,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "ALSA DIRETO · 48 KHZ · BIT-PERFECT", RGB(110, 247, 178));
         char vline[64];
-        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em 0.3", st->cfg.volume_pct);
+        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em 0.4", st->cfg.volume_pct);
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, vline, RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->cfg.volume_pct * 24 + 50) / 100);
     } else if (st->cat == CAT_CONQUISTAS) {
@@ -1561,12 +1729,12 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
                       cur_sel == 0, RGB(250, 204, 21));
         draw_list_row(dst, lx, ly + (rh + gap), lw, rh,
                       "Conta & Sincronização",
-                      "Em 0.3",
+                      "Em 0.4",
                       cur_sel == 1, RGB(155, 107, 255));
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "RetroAchievements", RGB(240, 246, 252));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430,
                           st->cfg.ra_mode ? "HARD" : "SOFT",
-                          "Wi-Fi + login chegam na fase 0.3",
+                          "Wi-Fi + login chegam na fase 0.4",
                           RGB(250, 204, 21));
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76,
@@ -1706,7 +1874,7 @@ static void draw_kv_card(uint32_t *dst, int x, int y, int w, const char *k, cons
 }
 
 static void draw_diag_view(uint32_t *dst, const app_t *st) {
-    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS 0.2", RGB(236, 244, 252));
+    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS 0.3", RGB(236, 244, 252));
     fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
     fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
     fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
@@ -1726,9 +1894,15 @@ static void draw_diag_view(uint32_t *dst, const app_t *st) {
     char th_l[64];
     snprintf(th_l, sizeof(th_l), "%.1f°C · 60.01 Hz · 1600×1440 (270°)", (double)st->temp_mc / 1000.0);
     draw_kv_card(dst, 76, 954, 680, "TÉRMICA SOC (thermal_zone0)", th_l, RGB(110, 247, 178));
-    draw_utf8(dst, &UF_SM, 84, 1094, "Log ALSA: /run/ultraos-audio.log", RGB(152, 166, 184));
-    draw_utf8(dst, &UF_SM, 84, 1130, "Log boot: /run/ultraos-boot.log", RGB(152, 166, 184));
-    draw_utf8(dst, &UF_SM, 84, 1184, "Tire o microSD p/ voltar ao ROCKNIX stock.", RGB(110, 247, 178));
+    char ra_ln[64], ll_ln[128];
+    snprintf(ra_ln, sizeof(ra_ln), "RETROARCH (/stock): %s", st->ra_stock_status[0] ? st->ra_stock_status : "?");
+    snprintf(ll_ln, sizeof(ll_ln), "Último jogo: %s", st->last_launch[0] ? st->last_launch : "Nenhum jogo aberto");
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1068, 664, ra_ln,
+                       (strcmp(st->ra_stock_status, "OK") == 0) ? RGB(110, 247, 178) : RGB(244, 114, 182));
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1102, 664, ll_ln, RGB(224, 232, 242));
+    draw_utf8_ellipsis(dst, &UF_SM, 84, 1142, 664, "Logs: /data/ultraos-launch.log · /run/ultraos-audio.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1176, "Log boot: /run/ultraos-boot.log", RGB(152, 166, 184));
+    draw_utf8(dst, &UF_SM, 84, 1220, "Tire o microSD p/ voltar ao ROCKNIX stock.", RGB(110, 247, 178));
 
     draw_bevel_panel(dst, 816, 264, 736, 1020, 18, RGB(18, 22, 28), 232);
     draw_utf8(dst, &UF_MD, 850, 294, "TESTADOR EVDEV + ANALÓGICO TMR", RGB(255, 159, 67));
@@ -1852,10 +2026,13 @@ static void render_frame(const app_t *st, double t, float peak) {
         draw_key_hint(g_canvas, &hx, hy, "←/→", "AJUSTAR");
         draw_key_hint(g_canvas, &hx, hy, "B / HOME", "FECHAR");
     } else if (st->view == VIEW_ROMS) {
-        draw_key_hint(g_canvas, &hx, hy, "A", "ABRIR");
+        const platform_t *p = &g_platforms[st->cat == CAT_JOGOS ? st->sel[CAT_JOGOS] : 0];
+        int is_dir = (st->rom_count > 0 && st->rom_sel < st->rom_count && st->rom_files[st->rom_sel].is_dir);
+        draw_key_hint(g_canvas, &hx, hy, "A", is_dir ? "ABRIR" : "JOGAR");
         draw_key_hint(g_canvas, &hx, hy, "B", "VOLTAR");
         draw_key_hint(g_canvas, &hx, hy, "X", "FAVORITO");
-        draw_key_hint(g_canvas, &hx, hy, "L/R", "CATEGORIA");
+        if (p->core_alt) draw_key_hint(g_canvas, &hx, hy, "Y", "CORE");
+        else draw_key_hint(g_canvas, &hx, hy, "L/R", "CATEGORIA");
         draw_key_hint(g_canvas, &hx, hy, "HOME", "MENU");
     } else {
         draw_key_hint(g_canvas, &hx, hy, "A", "ABRIR");
@@ -1874,6 +2051,24 @@ static void draw_toast_overlay(const app_t *st, double now) {
     draw_bevel_panel(g_canvas, tx, 162, tw, 56, 28, RGB(12, 18, 24), 248);
     draw_round_border(g_canvas, tx, 162, tw, 56, 28, 2, RGB(74, 222, 222), 210);
     draw_utf8_centered(g_canvas, &UF_MD, tx, 162, tw, 56, st->toast, RGB(110, 247, 178));
+}
+
+static void draw_launching_overlay(const app_t *st, const platform_t *p) {
+    fill_rect_alpha(g_canvas, 0, 0, LW, LH, RGB(6, 9, 13), 215);
+    int w = 980, h = 380;
+    int x = (LW - w) / 2, y = (LH - h) / 2;
+    draw_bevel_panel(g_canvas, x, y, w, h, 24, RGB(18, 23, 30), 252);
+    draw_round_border(g_canvas, x, y, w, h, 24, 3, p->accent, 225);
+    draw_utf8_centered(g_canvas, &UF_LG, x, y + 36, w, 50, "INICIANDO JOGO...", p->accent);
+    fill_rect_alpha(g_canvas, x + 70, y + 102, w - 140, 2, RGB(74, 88, 108), 160);
+    draw_utf8_ellipsis(g_canvas, &UF_MD, x + 64, y + 132, w - 128, st->launch_rom_name, RGB(240, 246, 252));
+    char meta[160];
+    snprintf(meta, sizeof(meta), "%s · %s · ALSA ES9018K2M", p->name, active_core_label(p));
+    draw_utf8_ellipsis(g_canvas, &UF_SM, x + 64, y + 188, w - 128, meta, RGB(110, 247, 178));
+    draw_bevel_panel(g_canvas, x + 64, y + 252, w - 128, 72, 14, RGB(10, 14, 19), 245);
+    draw_utf8_centered(g_canvas, &UF_SM, x + 72, y + 252, w - 144, 72,
+                       "MENU+STA: Sair   ·   MENU+X: Menu   ·   MENU+R1/L1: Save/Load",
+                       RGB(214, 224, 236));
 }
 
 /* ---------------- Framebuffer Linear (270 graus) ---------------- */
@@ -2176,6 +2371,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
     int a_edge = st->buttons[B_A] && !st->prev_buttons[B_A];
     int b_edge = st->buttons[B_B] && !st->prev_buttons[B_B];
     int x_edge = st->buttons[B_X] && !st->prev_buttons[B_X];
+    int y_edge = st->buttons[B_Y] && !st->prev_buttons[B_Y];
     int l_edge = st->buttons[B_L1] && !st->prev_buttons[B_L1];
     int r_edge = st->buttons[B_R1] && !st->prev_buttons[B_R1];
 
@@ -2205,8 +2401,17 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
     if (r_edge) { switch_category(st, +1); return; }
 
     if (st->view == VIEW_ROMS) {
+        int p_idx = (st->cat == CAT_JOGOS) ? st->sel[CAT_JOGOS] : 0;
+        platform_t *p = &g_platforms[p_idx];
         if (b_edge) {
-            st->view = VIEW_XMB;
+            if (st->rom_subpath[0]) {
+                char *sl = strrchr(st->rom_subpath, '/');
+                if (sl) *sl = '\0';
+                else st->rom_subpath[0] = '\0';
+                open_platform_roms(st, p_idx, 0);
+            } else {
+                st->view = VIEW_XMB;
+            }
             ultraos_audio_play(SFX_BACK);
         } else if (fired[0] && st->rom_count > 0) {
             st->rom_sel--;
@@ -2216,14 +2421,51 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             st->rom_sel++;
             clamp_list(&st->rom_sel, &st->rom_scroll, st->rom_count, 7);
             ultraos_audio_play(SFX_ITEM_MOVE);
-        } else if (x_edge && st->rom_count > 0) {
-            const platform_t *p = &g_platforms[st->sel[CAT_JOGOS]];
+        } else if (y_edge && p->core_alt) {
+            p->active_core ^= 1;
+            st->cfg_dirty = 1;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "Core ativo: %s", active_core_label(p));
+            show_toast(st, msg, 1.8);
+        } else if (x_edge && st->rom_count > 0 && !st->rom_files[st->rom_sel].is_dir) {
             int added = toggle_favorite(st, p->dir, st->rom_files[st->rom_sel].name);
             ultraos_audio_play(SFX_CHIME);
             show_toast(st, added ? "★ Adicionado aos favoritos" : "Removido dos favoritos", 1.5);
         } else if (a_edge && st->rom_count > 0) {
-            ultraos_audio_play(SFX_CONFIRM);
-            show_toast(st, "Emulador/core será ativado na fase 0.3", 2.0);
+            const file_item_t *it = &st->rom_files[st->rom_sel];
+            if (it->is_dir) {
+                if (st->rom_subpath[0]) {
+                    size_t cur_len = strlen(st->rom_subpath);
+                    size_t add_len = strlen(it->name);
+                    if (cur_len + 1 + add_len < sizeof(st->rom_subpath)) {
+                        snprintf(st->rom_subpath + cur_len, sizeof(st->rom_subpath) - cur_len, "/%s", it->name);
+                        open_platform_roms(st, p_idx, 0);
+                        ultraos_audio_play(SFX_CONFIRM);
+                    }
+                } else {
+                    copy_str(st->rom_subpath, sizeof(st->rom_subpath), it->name);
+                    open_platform_roms(st, p_idx, 0);
+                    ultraos_audio_play(SFX_CONFIRM);
+                }
+            } else {
+                const char *pdir = platform_dir_name(p);
+                int w;
+                if (st->rom_subpath[0]) {
+                    w = snprintf(st->launch_rom_path, sizeof(st->launch_rom_path),
+                                 "/mnt/sd/roms/%s/%s/%s", pdir, st->rom_subpath, it->name);
+                } else {
+                    w = snprintf(st->launch_rom_path, sizeof(st->launch_rom_path),
+                                 "/mnt/sd/roms/%s/%s", pdir, it->name);
+                }
+                if (w > 0 && (size_t)w < sizeof(st->launch_rom_path)) {
+                    copy_str(st->launch_rom_name, sizeof(st->launch_rom_name), it->name);
+                    st->launch_plat_idx = p_idx;
+                    st->pending_launch = 1;
+                } else {
+                    show_toast(st, "Caminho da ROM muito longo", 2.0);
+                }
+            }
         }
         return;
     }
@@ -2248,20 +2490,30 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         } else {
             switch_category(st, dir);
         }
+    } else if (y_edge && st->cat == CAT_JOGOS) {
+        platform_t *p = &g_platforms[st->sel[CAT_JOGOS]];
+        if (p->core_alt) {
+            p->active_core ^= 1;
+            st->cfg_dirty = 1;
+            ultraos_audio_play(SFX_ITEM_MOVE);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "Core %s: %s", p->badge, active_core_label(p));
+            show_toast(st, msg, 1.8);
+        }
     } else if (a_edge) {
         if (st->cat == CAT_JOGOS) {
             ultraos_audio_play(SFX_CONFIRM);
-            open_platform_roms(st, st->sel[CAT_JOGOS]);
+            open_platform_roms(st, st->sel[CAT_JOGOS], 1);
         } else if (st->cat == CAT_PORTS) {
             ultraos_audio_play(SFX_CONFIRM);
-            show_toast(st, "PortMaster chega na base 0.3", 1.8);
+            show_toast(st, "PortMaster chega na base 0.4", 1.8);
         } else if (st->cat == CAT_MUSICA) {
             if (st->sel[CAT_MUSICA] == 0) {
                 ultraos_audio_play_demo();
                 show_toast(st, "Tocando demo PS5 no DAC ES9018K2M", 2.0);
             } else {
                 ultraos_audio_play(SFX_CONFIRM);
-                show_toast(st, "Player FLAC/DSD bit-perfect na 0.3", 2.0);
+                show_toast(st, "Player FLAC/DSD bit-perfect na 0.4", 2.0);
             }
         } else if (st->cat == CAT_CONQUISTAS) {
             if (st->sel[CAT_CONQUISTAS] == 0) {
@@ -2270,7 +2522,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 ultraos_audio_play(SFX_CONFIRM);
             } else {
                 ultraos_audio_play(SFX_ITEM_MOVE);
-                show_toast(st, "Wi-Fi + RetroAchievements em 0.3", 1.8);
+                show_toast(st, "Wi-Fi + RetroAchievements em 0.4", 1.8);
             }
         } else if (st->cat == CAT_SISTEMA) {
             int s = st->sel[CAT_SISTEMA];
@@ -2294,8 +2546,308 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
     (void)ev_fds;
 }
 
+static void open_input_devices(int *ev_fds, int *ev_is_joy) {
+    for (int i = 0; i < 8; i++) {
+        ev_fds[i] = -1;
+        ev_is_joy[i] = 0;
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[128];
+        memset(name, 0, sizeof(name));
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
+            if (strstr(name, "gsensor") != NULL) { close(fd); continue; }
+            if (strstr(name, "joypad") != NULL || strstr(name, "gkd_atom") != NULL) ev_is_joy[i] = 1;
+        }
+        ev_fds[i] = fd;
+    }
+}
+
+static void close_input_devices(int *ev_fds) {
+    for (int i = 0; i < 8; i++) {
+        if (ev_fds[i] >= 0) {
+            close(ev_fds[i]);
+            ev_fds[i] = -1;
+        }
+    }
+}
+
+static void open_game_monitor_fds(int *pwr_fd, int *vol_fd) {
+    *pwr_fd = -1;
+    *vol_fd = -1;
+    for (int i = 0; i < 8; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[128];
+        memset(name, 0, sizeof(name));
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
+            if (*pwr_fd < 0 && strstr(name, "pwrkey") != NULL && strstr(name, "bt-") == NULL) {
+                *pwr_fd = fd;
+                continue;
+            }
+            if (*vol_fd < 0 && strstr(name, "gpio-keys") != NULL) {
+                *vol_fd = fd;
+                continue;
+            }
+        }
+        close(fd);
+    }
+}
+
+static void read_last_launch_error(char *out, size_t sz) {
+    copy_str(out, sz, "Verifique /data/ultraos-launch.log");
+    FILE *fp = fopen("/data/ultraos-launch.log", "r");
+    if (!fp) return;
+    char line[256];
+    char last_err[128] = "";
+    char last_any[128] = "";
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) {
+            line[--l] = '\0';
+        }
+        if (l == 0) continue;
+        if (strncmp(line, "ERRO:", 5) == 0) {
+            copy_str(last_err, sizeof(last_err), line + (line[5] == ' ' ? 6 : 5));
+        } else if (strncmp(line, "ULTRAOS_EXIT=", 13) != 0) {
+            copy_str(last_any, sizeof(last_any), line);
+        }
+    }
+    fclose(fp);
+    if (last_err[0]) copy_str(out, sz, last_err);
+    else if (last_any[0]) copy_str(out, sz, last_any);
+}
+
+static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, size_t *fb_size,
+                            struct fb_var_screeninfo *vi, struct fb_fix_screeninfo *fi,
+                            int *ev_fds, int *ev_is_joy, int *do_poweroff) {
+    const platform_t *p = &g_platforms[st->launch_plat_idx];
+    const char *core_spec = active_core_spec(p);
+
+    /* 1. Overlay visual de carregamento */
+    draw_launching_overlay(st, p);
+    blit_to_fb(*fb, vi, fi);
+
+    /* 2. SFX de confirmacao curto e gravacao de configuracoes */
+    ultraos_audio_play(SFX_CONFIRM);
+    usleep(140000);
+    if (st->cfg_dirty) save_config(st);
+
+    /* 3. Suspende thread de SFX e aguarda fechamento deterministico do PCM */
+    ultraos_audio_suspend();
+
+    /* 4. Libera framebuffer, TTY e evdev para o emulador */
+    if (*fb && *fb != MAP_FAILED) {
+        memset(*fb, 0, *fb_size);
+        munmap(*fb, *fb_size);
+        *fb = NULL;
+    }
+    if (*fb_fd >= 0) {
+        close(*fb_fd);
+        *fb_fd = -1;
+    }
+    if (*tty_fd >= 0) {
+        ioctl(*tty_fd, KDSETMODE, KD_TEXT);
+        close(*tty_fd);
+        *tty_fd = -1;
+    }
+    close_input_devices(ev_fds);
+
+    /* 5. Abre apenas teclas fisicas de Power e Volume para monitorar durante o jogo */
+    int pwr_fd = -1, vol_fd = -1;
+    open_game_monitor_fds(&pwr_fd, &vol_fd);
+
+    char hc_arg[4];
+    char ad_arg[4];
+    snprintf(hc_arg, sizeof(hc_arg), "%d", st->cfg.ra_mode ? 1 : 0);
+    snprintf(ad_arg, sizeof(ad_arg), "%d", p->analog_dpad ? 1 : 0);
+
+    pid_t pid = fork();
+    int wstatus = 0;
+    int child_reaped = 0;
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (pwr_fd >= 0) close(pwr_fd);
+        if (vol_fd >= 0) close(vol_fd);
+        char *const argv[] = {
+            (char *)"/usr/bin/ultraos-launch",
+            (char *)p->dir,
+            (char *)core_spec,
+            st->launch_rom_path,
+            hc_arg,
+            ad_arg,
+            NULL
+        };
+        execv("/usr/bin/ultraos-launch", argv);
+        _exit(127);
+    } else if (pid > 0) {
+        setpgid(pid, pid);
+        int pwr_down = 0;
+        double pwr_t0 = 0.0;
+
+        for (;;) {
+            pid_t w = waitpid(pid, &wstatus, WNOHANG);
+            if (w == pid || w < 0) {
+                child_reaped = 1;
+                break;
+            }
+
+            double cur = now_sec();
+            struct input_event ev;
+
+            /* Volume fisico direto no mixer do DAC ES9018K2M */
+            if (vol_fd >= 0) {
+                while (read(vol_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_KEY && ev.value != 0) {
+                        int delta = 0;
+                        if (ev.code == KEY_VOLUMEUP) delta = 5;
+                        else if (ev.code == KEY_VOLUMEDOWN) delta = -5;
+                        if (delta != 0) {
+                            int nv = st->cfg.volume_pct + delta;
+                            if (nv < 0) nv = 0;
+                            if (nv > 100) nv = 100;
+                            if (nv != st->cfg.volume_pct) {
+                                st->cfg.volume_pct = nv;
+                                st->cfg_dirty = 1;
+                                ultraos_audio_set_volume_hw_only(nv);
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Power: toque curto = Deep Sleep (SIGSTOP/CONT), segurar 2.5s = Desligar */
+            if (pwr_fd >= 0) {
+                while (read(pwr_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_KEY && ev.code == KEY_POWER && cur >= st->pwr_cooldown_until) {
+                        if (ev.value == 1 && !pwr_down) {
+                            pwr_down = 1;
+                            pwr_t0 = cur;
+                        } else if (ev.value == 0 && pwr_down) {
+                            double held = cur - pwr_t0;
+                            pwr_down = 0;
+                            if (held > 0.02 && held < 0.9) {
+                                kill(-pid, SIGSTOP);
+                                usleep(30000);
+                                sync();
+                                write_text_file("/sys/power/state", "mem\n");
+                                ultraos_audio_wake_restore_hw_only();
+                                char bbuf[32];
+                                if (read_text_file("/sys/class/backlight/backlight/brightness", bbuf, sizeof(bbuf)) == 0) {
+                                    if (atoi(bbuf) != st->cur_backlight) {
+                                        apply_backlight_pct(st, st->cfg.brightness_pct);
+                                    }
+                                }
+                                int mon[2] = { pwr_fd, vol_fd };
+                                drain_events(mon, 2);
+                                st->pwr_cooldown_until = now_sec() + 1.25;
+                                kill(-pid, SIGCONT);
+                            }
+                        }
+                    }
+                }
+                if (pwr_down && (cur - pwr_t0) >= 2.5) {
+                    kill(-pid, SIGTERM);
+                    for (int k = 0; k < 40; k++) {
+                        if (waitpid(pid, &wstatus, WNOHANG) == pid) {
+                            child_reaped = 1;
+                            break;
+                        }
+                        usleep(50000);
+                    }
+                    if (!child_reaped) {
+                        kill(-pid, SIGKILL);
+                        waitpid(pid, &wstatus, 0);
+                        child_reaped = 1;
+                    }
+                    *do_poweroff = 1;
+                    break;
+                }
+            }
+
+            if (!g_running) {
+                kill(-pid, SIGTERM);
+                waitpid(pid, &wstatus, 0);
+                child_reaped = 1;
+                break;
+            }
+
+            struct timespec req = {0, 40000000};
+            nanosleep(&req, NULL);
+        }
+    } else {
+        wstatus = -1;
+    }
+
+    if (pwr_fd >= 0) close(pwr_fd);
+    if (vol_fd >= 0) close(vol_fd);
+    if (st->cfg_dirty) save_config(st);
+
+    if (*do_poweroff) {
+        return 0;
+    }
+
+    /* 6. Readquire TTY, framebuffer e evdev */
+    usleep(40000);
+    *tty_fd = open("/dev/tty0", O_RDWR);
+    if (*tty_fd >= 0) ioctl(*tty_fd, KDSETMODE, KD_GRAPHICS);
+
+    *fb_fd = open("/dev/fb0", O_RDWR);
+    if (*fb_fd < 0) return -1;
+    if (ioctl(*fb_fd, FBIOGET_VSCREENINFO, vi) != 0 || ioctl(*fb_fd, FBIOGET_FSCREENINFO, fi) != 0) {
+        close(*fb_fd);
+        *fb_fd = -1;
+        return -1;
+    }
+    ioctl(*fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+    ioctl(*fb_fd, FBIOPAN_DISPLAY, vi);
+    *fb_size = fi->smem_len;
+    *fb = (uint8_t *)mmap(NULL, *fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, *fb_fd, 0);
+    if (*fb == MAP_FAILED) {
+        *fb = NULL;
+        close(*fb_fd);
+        *fb_fd = -1;
+        return -1;
+    }
+
+    open_input_devices(ev_fds, ev_is_joy);
+    drain_events(ev_fds, 8);
+    memset(st->buttons, 0, sizeof(st->buttons));
+    memset(st->prev_buttons, 0, sizeof(st->prev_buttons));
+    memset(st->repeat_at, 0, sizeof(st->repeat_at));
+    st->pwr_down_seen = 0;
+    st->hold_pwr = 0.0;
+    st->pwr_cooldown_until = now_sec() + 0.35;
+
+    ultraos_audio_resume();
+    refresh_telemetry(st);
+
+    if (pid < 0) {
+        copy_str(st->last_launch, sizeof(st->last_launch), "Erro: fork() falhou");
+        show_toast(st, "Falha ao iniciar processo do jogo", 3.0);
+    } else if (child_reaped && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
+        snprintf(st->last_launch, sizeof(st->last_launch), "OK (cod 0) · %.64s", st->launch_rom_name);
+        ultraos_audio_play(SFX_BACK);
+        show_toast(st, "Voltou ao UltraOS · eMMC intacto", 2.2);
+    } else {
+        int rc = (child_reaped && WIFEXITED(wstatus)) ? WEXITSTATUS(wstatus)
+               : ((child_reaped && WIFSIGNALED(wstatus)) ? (128 + WTERMSIG(wstatus)) : -1);
+        char errline[96];
+        read_last_launch_error(errline, sizeof(errline));
+        snprintf(st->last_launch, sizeof(st->last_launch), "Erro %d: %.72s", rc, errline);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Erro (%d): %.72s", rc, errline);
+        show_toast(st, msg, 3.2);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    app_t st;
+    static app_t st;
     memset(&st, 0, sizeof(st));
     st.max_backlight = 255;
     st.cur_backlight = 191;
@@ -2310,7 +2862,9 @@ int main(int argc, char **argv) {
 
     /* Modos offline de preview visual */
     if (argc >= 3 && (strcmp(argv[1], "--test-render") == 0 ||
-                      strcmp(argv[1], "--test-render-sys") == 0)) {
+                      strcmp(argv[1], "--test-render-sys") == 0 ||
+                      strcmp(argv[1], "--test-render-roms") == 0 ||
+                      strcmp(argv[1], "--test-render-diag") == 0)) {
         st.offline_mock = 1;
         load_config(&st);
         ultraos_audio_init(1);
@@ -2319,6 +2873,22 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--test-render-sys") == 0) {
             st.cat = CAT_SISTEMA;
             st.sel[CAT_SISTEMA] = 1; /* Volume DAC */
+        } else if (strcmp(argv[1], "--test-render-roms") == 0) {
+            st.cat = CAT_JOGOS;
+            st.sel[CAT_JOGOS] = 3; /* PlayStation (com core trocavel) */
+            st.view = VIEW_ROMS;
+            st.rom_count = 4;
+            copy_str(st.rom_files[0].name, MAX_NAME, "Classicos");
+            st.rom_files[0].is_dir = 1;
+            copy_str(st.rom_files[1].name, MAX_NAME, "Castlevania - Symphony of the Night.chd");
+            copy_str(st.rom_files[2].name, MAX_NAME, "Final Fantasy VII.m3u");
+            copy_str(st.rom_files[3].name, MAX_NAME, "Metal Gear Solid.chd");
+            copy_str(st.favs[0], sizeof(st.favs[0]), "psx/Castlevania - Symphony of the Night.chd");
+            st.fav_count = 1;
+            st.rom_sel = 1;
+        } else if (strcmp(argv[1], "--test-render-diag") == 0) {
+            st.view = VIEW_DIAG;
+            copy_str(st.last_launch, sizeof(st.last_launch), "OK (cod 0) · Sonic Adventure.chd");
         } else {
             st.cat = CAT_JOGOS;
             st.sel[CAT_JOGOS] = 1; /* Sega Saturn (mostrando PICO-8 na lista!) */
@@ -2378,21 +2948,7 @@ int main(int argc, char **argv) {
 
     int ev_fds[8];
     int ev_is_joy[8];
-    for (int i = 0; i < 8; i++) {
-        ev_fds[i] = -1;
-        ev_is_joy[i] = 0;
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd < 0) continue;
-        char name[128];
-        memset(name, 0, sizeof(name));
-        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
-            if (strstr(name, "gsensor") != NULL) { close(fd); continue; }
-            if (strstr(name, "joypad") != NULL || strstr(name, "gkd_atom") != NULL) ev_is_joy[i] = 1;
-        }
-        ev_fds[i] = fd;
-    }
+    open_input_devices(ev_fds, ev_is_joy);
 
     /* Som de boas-vindas sutil */
     ultraos_audio_play(SFX_PULSE);
@@ -2459,6 +3015,17 @@ int main(int argc, char **argv) {
             process_actions(&st, cur, ev_fds, &do_reboot, &do_poweroff, &do_sleep);
         }
 
+        if (st.pending_launch) {
+            st.pending_launch = 0;
+            int lrc = run_game_session(&st, &tty_fd, &fb_fd, &fb, &fb_size, &vi, &fi,
+                                       ev_fds, ev_is_joy, &do_poweroff);
+            if (do_poweroff) break;
+            if (lrc < 0) break;
+            last_t = now_sec();
+            last_tel = last_t;
+            continue;
+        }
+
         if (do_sleep) {
             do_deep_sleep(&st, ev_fds);
             last_t = now_sec();
@@ -2482,11 +3049,9 @@ int main(int argc, char **argv) {
     }
 
     if (st.cfg_dirty) save_config(&st);
-    for (int i = 0; i < 8; i++) {
-        if (ev_fds[i] >= 0) close(ev_fds[i]);
-    }
-    munmap(fb, fb_size);
-    close(fb_fd);
+    close_input_devices(ev_fds);
+    if (fb && fb != MAP_FAILED) munmap(fb, fb_size);
+    if (fb_fd >= 0) close(fb_fd);
     if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
     ultraos_audio_shutdown();
 

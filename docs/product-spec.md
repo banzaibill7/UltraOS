@@ -1,6 +1,6 @@
 # Especificação de Produto — UltraOS v1.0
 
-**Versão atual:** `0.2` *(escopo alvo: v1.0)*
+**Versão atual:** `0.3` *(escopo alvo: v1.0)*
 
 Documento oficial com as definições de escopo, experiência do usuário (UI/UX), identidade visual e design sonoro da primeira versão do **UltraOS**, focado exclusivamente no **Game Kiddy GKD 350H Ultra (Rockchip RK3576S)**.
 

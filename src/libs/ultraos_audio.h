@@ -41,6 +41,10 @@ void ultraos_audio_get_info(char *buf, size_t sz);
 void ultraos_audio_suspend(void);
 void ultraos_audio_resume(void);
 
+/* Controle direto do mixer (/dev/snd/controlC0) enquanto SFX/PCM estao suspensos (em jogo). */
+void ultraos_audio_set_volume_hw_only(int pct);
+void ultraos_audio_wake_restore_hw_only(void);
+
 /* Encerra thread e libera recursos. */
 void ultraos_audio_shutdown(void);
 

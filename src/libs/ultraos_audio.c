@@ -1,8 +1,9 @@
 /*
- * UltraOS 0.2 - Audio nativo ALSA direto para ESS ES9018K2M + SFX estilo PS5
+ * UltraOS 0.3 - Audio nativo ALSA direto para ESS ES9018K2M + SFX estilo PS5
  *
  * Zero dependencias externas: usa apenas <sound/asound.h> + pthread + libm.
  *   - Abre /dev/snd/pcmC0D0p sob demanda e fecha apos ~1.5 s ocioso.
+ *   - Suspend deterministico aguarda fechamento total do PCM (zero EBUSY em jogos).
  *   - Descobre controle de volume e switches de unmute em /dev/snd/controlC0.
  *   - Reaplica unmute + volume automaticamente ao sair de Deep Sleep.
  */
@@ -73,6 +74,7 @@ static int g_vol_pct = 65;
 static int g_sfx_mode = 2; /* 0=Mudo, 1=Baixo, 2=Ligado */
 static int g_suspended = 0;
 static int g_quit = 0;
+static int g_pcm_open = 0;
 static float g_peak = 0.0f;
 
 static mixer_vol_t g_vol_ctls[MAX_VOL_CTLS];
@@ -80,6 +82,13 @@ static int g_num_vol_ctls = 0;
 static mixer_sw_t g_switches[MAX_SWITCHES];
 static int g_num_switches = 0;
 static char g_audio_info[96] = "OFFLINE / SIMULADO";
+
+static int is_audio_stopping(void) {
+    pthread_mutex_lock(&g_mtx);
+    int stop = (g_suspended || g_quit);
+    pthread_mutex_unlock(&g_mtx);
+    return stop;
+}
 
 static int str_contains_ci(const char *hay, const char *needle) {
     if (!hay || !needle || !*needle) return 0;
@@ -552,6 +561,7 @@ static void write_sfx_pcm(int fd, int fmt, unsigned int rate, const sfx_buf_t *s
 
     size_t pos = 0;
     while (pos < out_frames) {
+        if (is_audio_stopping()) return;
         size_t chunk = out_frames - pos;
         if (chunk > 512) chunk = 512;
 
@@ -590,6 +600,7 @@ static void write_sfx_pcm(int fd, int fmt, unsigned int rate, const sfx_buf_t *s
 
         size_t off = 0;
         while (off < chunk) {
+            if (is_audio_stopping()) return;
             struct snd_xferi x;
             memset(&x, 0, sizeof(x));
             x.buf = (fmt == SNDRV_PCM_FORMAT_S16_LE) ? (void *)(buf16 + off * 2)
@@ -608,6 +619,18 @@ static void write_sfx_pcm(int fd, int fmt, unsigned int rate, const sfx_buf_t *s
         }
         pos += chunk;
     }
+}
+
+static void close_pcm_and_notify(int *pcm_fd) {
+    if (*pcm_fd >= 0) {
+        ioctl(*pcm_fd, SNDRV_PCM_IOCTL_DROP);
+        close(*pcm_fd);
+        *pcm_fd = -1;
+    }
+    pthread_mutex_lock(&g_mtx);
+    g_pcm_open = 0;
+    pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_mtx);
 }
 
 static void *audio_thread_fn(void *arg) {
@@ -648,11 +671,7 @@ static void *audio_thread_fn(void *arg) {
             g_q_count = 0;
             int quit = g_quit;
             pthread_mutex_unlock(&g_mtx);
-            if (pcm_fd >= 0) {
-                ioctl(pcm_fd, SNDRV_PCM_IOCTL_DROP);
-                close(pcm_fd);
-                pcm_fd = -1;
-            }
+            close_pcm_and_notify(&pcm_fd);
             if (quit) break;
             pthread_mutex_lock(&g_mtx);
             while (g_suspended && !g_quit) {
@@ -674,19 +693,29 @@ static void *audio_thread_fn(void *arg) {
 
         if (!has_sfx) {
             /* Auto-release apos 1.5 s ocioso para liberar o DAC */
-            if (pcm_fd >= 0) {
-                ioctl(pcm_fd, SNDRV_PCM_IOCTL_DROP);
-                close(pcm_fd);
-                pcm_fd = -1;
-            }
+            close_pcm_and_notify(&pcm_fd);
             continue;
         }
 
         if (sfx_mode == 0 || vol_pct <= 0) continue;
 
         if (pcm_fd < 0) {
+            pthread_mutex_lock(&g_mtx);
+            if (g_suspended || g_quit) {
+                pthread_mutex_unlock(&g_mtx);
+                continue;
+            }
+            g_pcm_open = 1;
+            pthread_mutex_unlock(&g_mtx);
+
             pcm_fd = open_pcm(&pcm_fmt, &pcm_rate);
-            if (pcm_fd < 0) continue;
+            if (pcm_fd < 0) {
+                pthread_mutex_lock(&g_mtx);
+                g_pcm_open = 0;
+                pthread_cond_broadcast(&g_cond);
+                pthread_mutex_unlock(&g_mtx);
+                continue;
+            }
         }
 
         float mode_gain = (sfx_mode == 1) ? 0.42f : 0.88f;
@@ -695,10 +724,7 @@ static void *audio_thread_fn(void *arg) {
         write_sfx_pcm(pcm_fd, pcm_fmt, pcm_rate, &g_sfx[sfx], mode_gain * sw_gain);
     }
 
-    if (pcm_fd >= 0) {
-        ioctl(pcm_fd, SNDRV_PCM_IOCTL_DROP);
-        close(pcm_fd);
-    }
+    close_pcm_and_notify(&pcm_fd);
     return NULL;
 }
 
@@ -715,7 +741,7 @@ int ultraos_audio_init(int offline) {
 
     FILE *fp = fopen("/run/ultraos-audio.log", "w");
     if (fp) {
-        fprintf(fp, "UltraOS 0.2 ALSA init\n");
+        fprintf(fp, "UltraOS 0.3 ALSA init\n");
         fclose(fp);
     }
 
@@ -731,6 +757,7 @@ int ultraos_audio_init(int offline) {
 
     g_quit = 0;
     g_suspended = 0;
+    g_pcm_open = 0;
     if (pthread_create(&g_thread, NULL, audio_thread_fn, NULL) != 0) {
         log_audio("pthread_create falhou");
         g_offline = 1;
@@ -780,6 +807,17 @@ void ultraos_audio_set_volume(int pct) {
     }
 }
 
+void ultraos_audio_set_volume_hw_only(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    pthread_mutex_lock(&g_mtx);
+    g_vol_pct = pct;
+    pthread_mutex_unlock(&g_mtx);
+    if (!g_offline) {
+        apply_mixer_locked(pct, 0);
+    }
+}
+
 int ultraos_audio_get_volume(void) {
     pthread_mutex_lock(&g_mtx);
     int v = g_vol_pct;
@@ -817,28 +855,48 @@ void ultraos_audio_get_info(char *buf, size_t sz) {
 
 void ultraos_audio_suspend(void) {
     if (!g_initialized || g_offline) return;
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_nsec += 500000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
     pthread_mutex_lock(&g_mtx);
     g_suspended = 1;
-    pthread_cond_signal(&g_cond);
+    pthread_cond_broadcast(&g_cond);
+    while (g_pcm_open && !g_quit) {
+        if (pthread_cond_timedwait(&g_cond, &g_mtx, &deadline) == ETIMEDOUT) {
+            break;
+        }
+    }
+    int still_open = g_pcm_open;
     pthread_mutex_unlock(&g_mtx);
-    /* Da tempo curto para a thread fechar /dev/snd/pcmC0D0p antes do suspend */
-    usleep(80000);
+    if (still_open) {
+        log_audio("aviso: timeout aguardando fechamento de /dev/snd/pcmC0D0p no suspend");
+    }
 }
 
-void ultraos_audio_resume(void) {
+void ultraos_audio_wake_restore_hw_only(void) {
     if (!g_initialized || g_offline) return;
     /* Aguarda estabilizacao do barramento I2C pos-wake e faz bounce (near -> raw)
-     * para contornar o cache regmap do driver es9018k2m que acorda em 0 dB. */
+     * mantendo a thread de SFX suspensa (para nao disputar PCM com o emulador). */
     usleep(25000);
     pthread_mutex_lock(&g_mtx);
     int vol = g_vol_pct;
     pthread_mutex_unlock(&g_mtx);
     apply_mixer_locked(vol, 1);
-    log_audio("resume: volume/unmute reaplicado com bounce no DAC ES9018K2M");
+    log_audio("wake hw-only: volume/unmute reaplicado com bounce no DAC ES9018K2M");
+}
+
+void ultraos_audio_resume(void) {
+    if (!g_initialized || g_offline) return;
+    ultraos_audio_wake_restore_hw_only();
 
     pthread_mutex_lock(&g_mtx);
     g_suspended = 0;
-    pthread_cond_signal(&g_cond);
+    pthread_cond_broadcast(&g_cond);
     pthread_mutex_unlock(&g_mtx);
 }
 
@@ -848,7 +906,7 @@ void ultraos_audio_shutdown(void) {
         pthread_mutex_lock(&g_mtx);
         g_quit = 1;
         g_suspended = 0;
-        pthread_cond_signal(&g_cond);
+        pthread_cond_broadcast(&g_cond);
         pthread_mutex_unlock(&g_mtx);
         pthread_join(g_thread, NULL);
         if (g_cond_ready) {

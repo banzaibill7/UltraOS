@@ -13,7 +13,7 @@ help:
 	@echo "  make build-boot         Gera e verifica out/boot.scr via mkboot.py"
 	@echo "  make gen-font           Gera out/ultraos_font.h (atlas anti-aliased PT-BR)"
 	@echo "  make test-bringup-host  Compila ultraos-bringup (a0.1) e gera preview PPM"
-	@echo "  make test-xmb-host      Compila ultraos-xmb (0.2) e gera previews PPM"
+	@echo "  make test-xmb-host      Compila ultraos-xmb (0.3) e gera previews PPM"
 	@echo "  make build-bringup      Empacota out/sd-p1/ (aarch64 estático + initrd + squashfs)"
 	@echo "  make package-bringup    Gera out/ultraos-$(VERSION)-sd-p1.zip pronto para o microSD"
 	@echo "  make clean              Remove o diretório de saída out/"
@@ -31,7 +31,7 @@ check-env:
 
 lint-scripts:
 	@echo "Validando sintaxe POSIX dos scripts shell..."
-	@for f in $$(find tools -type f -name '*.sh' | sort) boot/initrd/init rootfs/overlay/etc/init.d/rcS rootfs/overlay/etc/init.d/rcK; do \
+	@for f in $$(find tools -type f -name '*.sh' | sort) boot/initrd/init rootfs/overlay/etc/init.d/rcS rootfs/overlay/etc/init.d/rcK rootfs/overlay/usr/bin/ultraos-launch; do \
 		if [ -f "$$f" ]; then \
 			printf "  [sh -n] %s ... " "$$f"; \
 			sh -n "$$f" && echo "OK"; \
