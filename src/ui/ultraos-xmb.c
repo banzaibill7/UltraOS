@@ -1,5 +1,5 @@
 /*
- * UltraOS 0.4.4 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.4.5 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
@@ -16,7 +16,7 @@
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.4.4"
+#define ULTRAOS_VER "0.4.5"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
@@ -157,26 +157,29 @@ typedef struct {
 } platform_t;
 
 static platform_t g_platforms[] = {
-    { "Dreamcast",        "dreamcast",    "dc",         NULL,          "DC",  "60 FPS · 1600×1440", "flycast_libretro.so",         "Flycast",          "flycast2021_libretro.so",  "Flycast 2021",  RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
-    { "Sega Saturn",      "saturn",       "segasaturn", NULL,          "SAT", "60 FPS · 1600×1440", "yabasanshiro_libretro.so",    "YabaSanshiro",     NULL,                       NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
-    { "Nintendo 64",      "n64",          NULL,         NULL,          "N64", "60 FPS · 1600×1440", "mupen64plus_next_libretro.so","Mupen64Plus-Next", "parallel_n64_libretro.so", "ParaLLEl N64",  RGB(255, 159, 67),  0, 0, 0, 0, 0, "" },
-    { "PlayStation",      "psx",          "ps1",        "playstation", "PS1", "60 FPS · 1600×1440", "pcsx_rearmed_libretro.so",    "PCSX-ReARMed",     "swanstation_libretro.so",  "SwanStation",   RGB(155, 107, 255), 0, 1, 0, 0, 0, "" },
-    { "PSP",              "psp",          NULL,         NULL,          "PSP", "60 FPS · 1600×1440", "standalone:ppsspp",           "PPSSPP",           NULL,                       NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
-    { "Nintendo DS",      "nds",          NULL,         NULL,          "NDS", "60 FPS · 1600×1440", "melondsds_libretro.so",       "melonDS DS",       "melonds_libretro.so",      "melonDS",       RGB(110, 247, 178), 0, 0, 0, 0, 0, "" },
-    { "PICO-8",           "pico8",        "pico-8",     NULL,          "P8",  "60 FPS · 128×128",   "fake08_libretro.so",          "Fake-08",          "native:pico8",             "PICO-8 Nativo", RGB(244, 114, 182), 1, 0, 1, 0, 0, "" },
-    { "Game Boy Advance", "gba",          NULL,         NULL,          "GBA", "60 FPS · 240×160",   "mgba_libretro.so",            "mGBA",             "gpsp_libretro.so",         "gpSP",          RGB(155, 107, 255), 0, 0, 1, 0, 0, "" },
-    { "SNES",             "snes",         "sfc",        NULL,          "SFC", "60 FPS · 256×224",   "snes9x_libretro.so",          "Snes9x",           "bsnes_libretro.so",        "bsnes",         RGB(167, 139, 250), 0, 0, 1, 0, 0, "" },
-    { "Mega Drive",       "megadrive",    "genesis",    "md",          "MD",  "60 FPS · 320×224",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "picodrive_libretro.so",    "PicoDrive",     RGB(255, 159, 67),  0, 0, 1, 0, 0, "" },
-    { "Sega CD",          "segacd",       "megacd",     NULL,          "SCD", "60 FPS · 320×224",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "picodrive_libretro.so",    "PicoDrive",     RGB(74, 222, 222),  0, 1, 1, 0, 0, "" },
-    { "Sega 32X",         "sega32x",      "32x",        NULL,          "32X", "60 FPS · 320×224",   "picodrive_libretro.so",       "PicoDrive",        NULL,                       NULL,            RGB(244, 114, 182), 0, 0, 1, 0, 0, "" },
-    { "Arcade (FBNeo)",   "fbneo",        "arcade",     "mame",        "ARC", "60 FPS · ARCADE",    "fbneo_libretro.so",           "FBNeo",            "mame2003_plus_libretro.so","MAME 2003+",    RGB(250, 204, 21),  0, 0, 1, 0, 0, "" },
-    { "Neo Geo",          "neogeo",       NULL,         NULL,          "NEO", "60 FPS · 320×224",   "fbneo_libretro.so",           "FBNeo",            "geolith_libretro.so",      "Geolith",       RGB(251, 146, 60),  0, 0, 1, 0, 0, "" },
-    { "PC Engine",        "pcengine",     "pce",        "tg16",        "PCE", "60 FPS · 256×240",   "beetle_pce_fast_libretro.so", "Beetle PCE Fast",  "beetle_pce_libretro.so",   "Beetle PCE",    RGB(110, 247, 178), 0, 1, 1, 0, 0, "" },
-    { "NES",              "nes",          "fc",         NULL,          "NES", "60 FPS · 256×240",   "fceumm_libretro.so",          "FCEUmm",           "nestopia_libretro.so",     "Nestopia",      RGB(248, 113, 113), 0, 0, 1, 0, 0, "" },
-    { "Master System",    "mastersystem", "sms",        NULL,          "SMS", "60 FPS · 256×192",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "smsplus_libretro.so",      "SMS Plus",      RGB(56, 189, 248),  0, 0, 1, 0, 0, "" },
-    { "Game Boy Color",   "gbc",          NULL,         NULL,          "GBC", "60 FPS · 160×144",   "gambatte_libretro.so",        "Gambatte",         "sameboy_libretro.so",      "SameBoy",       RGB(163, 230, 53),  0, 0, 1, 0, 0, "" },
-    { "Game Boy",         "gb",           NULL,         NULL,          "GB",  "60 FPS · 160×144",   "gambatte_libretro.so",        "Gambatte",         "sameboy_libretro.so",      "SameBoy",       RGB(110, 247, 178), 0, 0, 1, 0, 0, "" },
-    { "Game Gear",        "gamegear",     "gg",         NULL,          "GG",  "60 FPS · 160×144",   "genesis_plus_gx_libretro.so", "Genesis Plus GX",  "gearsystem_libretro.so",   "Gearsystem",    RGB(52, 211, 153),  0, 0, 1, 0, 0, "" },
+    /* Portateis (por empresa -> lancamento) */
+    { "Game Boy",         "gb",           NULL,         NULL,          "GB",  "60 FPS · 160×144",   "gambatte_libretro.so",         "Gambatte",         "sameboy_libretro.so",       "SameBoy",       RGB(110, 247, 178), 0, 0, 1, 0, 0, "" },
+    { "Game Boy Color",   "gbc",          NULL,         NULL,          "GBC", "60 FPS · 160×144",   "gambatte_libretro.so",         "Gambatte",         "sameboy_libretro.so",       "SameBoy",       RGB(163, 230, 53),  0, 0, 1, 0, 0, "" },
+    { "Game Boy Advance", "gba",          NULL,         NULL,          "GBA", "60 FPS · 240×160",   "mgba_libretro.so",             "mGBA",             "gpsp_libretro.so",          "gpSP",          RGB(155, 107, 255), 0, 0, 1, 0, 0, "" },
+    { "Nintendo DS",      "nds",          NULL,         NULL,          "NDS", "60 FPS · 1600×1440", "melondsds_libretro.so",        "melonDS DS",       "melonds_libretro.so",       "melonDS",       RGB(110, 247, 178), 0, 0, 0, 0, 0, "" },
+    { "Game Gear",        "gamegear",     "gg",         NULL,          "GG",  "60 FPS · 160×144",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "gearsystem_libretro.so",    "Gearsystem",    RGB(52, 211, 153),  0, 0, 1, 0, 0, "" },
+    { "PSP",              "psp",          NULL,         NULL,          "PSP", "60 FPS · 1600×1440", "standalone:ppsspp",            "PPSSPP",           NULL,                        NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
+    /* Mesa (por empresa -> lancamento) */
+    { "PC Engine",        "pcengine",     "pce",        "tg16",        "PCE", "60 FPS · 256×240",   "beetle_pce_fast_libretro.so",  "Beetle PCE Fast",  "beetle_pce_libretro.so",    "Beetle PCE",    RGB(110, 247, 178), 0, 1, 1, 0, 0, "" },
+    { "NES",              "nes",          "fc",         NULL,          "NES", "60 FPS · 256×240",   "fceumm_libretro.so",           "FCEUmm",           "nestopia_libretro.so",      "Nestopia",      RGB(248, 113, 113), 0, 0, 1, 0, 0, "" },
+    { "Super Nintendo",   "snes",         "sfc",        NULL,          "SFC", "60 FPS · 256×224",   "snes9x_libretro.so",           "Snes9x",           "bsnes_libretro.so",         "bsnes",         RGB(167, 139, 250), 0, 0, 1, 0, 0, "" },
+    { "Nintendo 64",      "n64",          NULL,         NULL,          "N64", "60 FPS · 1600×1440", "mupen64plus_next_libretro.so", "Mupen64Plus-Next", "parallel_n64_libretro.so",  "ParaLLEl N64",  RGB(255, 159, 67),  0, 0, 0, 0, 0, "" },
+    { "Master System",    "mastersystem", "sms",        NULL,          "SMS", "60 FPS · 256×192",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "smsplus_libretro.so",       "SMS Plus",      RGB(56, 189, 248),  0, 0, 1, 0, 0, "" },
+    { "Mega Drive",       "megadrive",    "genesis",    "md",          "MD",  "60 FPS · 320×224",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "picodrive_libretro.so",     "PicoDrive",     RGB(255, 159, 67),  0, 0, 1, 0, 0, "" },
+    { "Sega CD",          "segacd",       "megacd",     NULL,          "SCD", "60 FPS · 320×224",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "picodrive_libretro.so",     "PicoDrive",     RGB(74, 222, 222),  0, 1, 1, 0, 0, "" },
+    { "Sega 32X",         "sega32x",      "32x",        NULL,          "32X", "60 FPS · 320×224",   "picodrive_libretro.so",        "PicoDrive",        NULL,                        NULL,            RGB(244, 114, 182), 0, 0, 1, 0, 0, "" },
+    { "Sega Saturn",      "saturn",       "segasaturn", NULL,          "SAT", "60 FPS · 1600×1440", "yabasanshiro_libretro.so",     "YabaSanshiro",     NULL,                        NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
+    { "Dreamcast",        "dreamcast",    "dc",         NULL,          "DC",  "60 FPS · 1600×1440", "flycast_libretro.so",          "Flycast",          "flycast2021_libretro.so",   "Flycast 2021",  RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
+    { "Neo Geo",          "neogeo",       NULL,         NULL,          "NEO", "60 FPS · 320×224",   "fbneo_libretro.so",            "FBNeo",            "geolith_libretro.so",       "Geolith",       RGB(251, 146, 60),  0, 0, 1, 0, 0, "" },
+    { "PlayStation",      "psx",          "ps1",        "playstation", "PS1", "60 FPS · 1600×1440", "pcsx_rearmed_libretro.so",     "PCSX-ReARMed",     "swanstation_libretro.so",   "SwanStation",   RGB(155, 107, 255), 0, 1, 0, 0, 0, "" },
+    /* Arcade & Fantasia */
+    { "Arcade (FBNeo)",   "fbneo",        "arcade",     "mame",        "ARC", "60 FPS · ARCADE",    "fbneo_libretro.so",            "FBNeo",            "mame2003_plus_libretro.so", "MAME 2003+",    RGB(250, 204, 21),  0, 0, 1, 0, 0, "" },
+    { "PICO-8",           "pico8",        "pico-8",     NULL,          "P8",  "60 FPS · 128×128",   "fake08_libretro.so",           "Fake-08",          "native:pico8",              "PICO-8 Nativo", RGB(244, 114, 182), 1, 0, 1, 0, 0, "" },
 };
 #define PLATFORM_COUNT ((int)(sizeof(g_platforms) / sizeof(g_platforms[0])))
 
@@ -186,6 +189,13 @@ static const char *active_core_spec(const platform_t *p) {
 
 static const char *active_core_label(const platform_t *p) {
     return (p->active_core && p->core_alt_label) ? p->core_alt_label : p->core_primary_label;
+}
+
+static const char *active_core_runtime(const platform_t *p) {
+    const char *spec = active_core_spec(p);
+    if (strncmp(spec, "standalone:", 11) == 0) return "STANDALONE";
+    if (strncmp(spec, "native:", 7) == 0) return "NATIVO";
+    return "RETROARCH";
 }
 
 static const char *platform_dir_name(const platform_t *p) {
@@ -2230,9 +2240,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", st->rom_count, pdir);
         }
         draw_showcase_art(dst, fx, fy, fw, fh, plat_idx, p->badge, sub, p->accent);
-        char oled_l[96];
-        snprintf(oled_l, sizeof(oled_l), "%s · 60 FPS", active_core_label(p));
-        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, oled_l, "1600×1440");
+        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, active_core_label(p), active_core_runtime(p));
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
         draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
@@ -2249,16 +2257,8 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         for (int vi = 0; vi < visible; vi++) {
             int idx = scr + vi;
             if (idx >= PLATFORM_COUNT) break;
-            char bbuf[16];
-            if (idx == cur_sel) {
-                bbuf[0] = '\0';
-            } else if (g_platforms[idx].count > 0) {
-                snprintf(bbuf, sizeof(bbuf), "%s · %d", g_platforms[idx].badge, g_platforms[idx].count);
-            } else {
-                snprintf(bbuf, sizeof(bbuf), "%s", g_platforms[idx].badge);
-            }
             draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
-                          g_platforms[idx].name, bbuf,
+                          g_platforms[idx].name, "",
                           (idx == cur_sel), g_platforms[idx].accent);
         }
         const platform_t *p = &g_platforms[cur_sel];
@@ -2266,9 +2266,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         char sub[128];
         snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", p->count, platform_dir_name(p));
         draw_showcase_art(dst, fx, fy, fw, fh, cur_sel, p->badge, sub, p->accent);
-        char oled_l[96];
-        snprintf(oled_l, sizeof(oled_l), "%s · 60 FPS", active_core_label(p));
-        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, oled_l, "1600×1440");
+        draw_oled_spec_pill(dst, fx, py_pill, fw, 74, active_core_label(p), active_core_runtime(p));
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
         draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
@@ -4151,7 +4149,7 @@ int main(int argc, char **argv) {
     st.max_backlight = 255;
     st.cur_backlight = 191;
     st.cat = CAT_JOGOS;
-    st.sel[CAT_JOGOS] = 1; /* Sega Saturn em foco por padrao */
+    st.sel[CAT_JOGOS] = 0; /* Game Boy (topo da lista ordenada) */
     st.prev_cat = CAT_JOGOS;
     st.cat_trans = 1.0f;
 
@@ -4209,7 +4207,11 @@ int main(int argc, char **argv) {
             st.osk_col = 3;
         } else if (strcmp(argv[1], "--test-render-roms") == 0) {
             st.cat = CAT_JOGOS;
-            st.sel[CAT_JOGOS] = 3; /* PlayStation (com core trocavel) */
+            int psx_idx = 0;
+            for (int i = 0; i < PLATFORM_COUNT; i++) {
+                if (strcmp(g_platforms[i].dir, "psx") == 0) { psx_idx = i; break; }
+            }
+            st.sel[CAT_JOGOS] = psx_idx; /* PlayStation (com core trocavel) */
             st.view = VIEW_ROMS;
             st.rom_count = 4;
             copy_str(st.rom_files[0].name, MAX_NAME, "Classicos");
@@ -4229,7 +4231,7 @@ int main(int argc, char **argv) {
             copy_str(st.last_launch, sizeof(st.last_launch), "OK (cod 0) · Sonic Adventure.chd");
         } else {
             st.cat = CAT_JOGOS;
-            st.sel[CAT_JOGOS] = 1; /* Sega Saturn (mostrando PICO-8 na lista!) */
+            st.sel[CAT_JOGOS] = 2; /* Game Boy Advance (mostra nova ordem portateis -> mesa) */
         }
         st.prev_cat = st.cat;
         st.cat_trans = 1.0f;
@@ -4371,6 +4373,16 @@ int main(int argc, char **argv) {
             process_actions(&st, cur, ev_fds, &do_reboot, &do_poweroff, &do_sleep);
         }
         memset(st.press_count, 0, sizeof(st.press_count));
+
+        if (do_reboot || do_poweroff) {
+            if (ota_busy) {
+                do_reboot = 0;
+                do_poweroff = 0;
+                show_toast(&st, "Aguarde a conclusão da atualização OTA", 2.2);
+            } else {
+                break;
+            }
+        }
 
         if (st.pending_launch) {
             st.pending_launch = 0;

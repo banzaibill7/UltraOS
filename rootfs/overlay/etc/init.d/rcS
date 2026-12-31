@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.4 - Inicializacao do userland (BusyBox rcS)
+# UltraOS 0.4.5 - Inicializacao do userland (BusyBox rcS)
 
 mkdir -p /proc /sys /dev/pts /tmp /run /run/ultraos /run/rocknix /var/log /data /mnt/sd
 mount -t proc proc /proc 2>/dev/null || true
@@ -86,7 +86,7 @@ if [ -r /sys/block/mmcblk0/stat ]; then
 	emmc_wr="${7:-?}"
 fi
 {
-	echo "ULTRAOS_VERSION=0.4.4"
+	echo "ULTRAOS_VERSION=0.4.5"
 	echo "EMMC_SECTORS_WRITTEN=$emmc_wr"
 	if [ -d /stock/etc ]; then
 		echo "STOCK_RO=MOUNTED"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.4.4 - Launcher de emulacao (Hibrido RO sobre /stock)
+# UltraOS 0.4.5 - Launcher de emulacao (Hibrido RO sobre /stock)
 # Uso: ultraos-launch <sys_id> <core_spec> <rom_path> <ra_hardcore_0_1> <analog_dpad_0_1>
 #
 # Garantia de seguranca: nenhuma escrita no eMMC (/stock e estritamente RO).
@@ -259,7 +259,7 @@ extract_zip_rom_if_needed() {
 
 write_ra_override() {
 	cat > "$RA_OVR" <<EOF
-# UltraOS 0.4.4 - Override de sessao (gerado automaticamente)
+# UltraOS 0.4.5 - Override de sessao (gerado automaticamente)
 video_driver = "gl"
 video_context_driver = "$RA_CTX_DRIVER"
 video_fullscreen = "true"
@@ -269,12 +269,18 @@ video_allow_rotate = "true"
 aspect_ratio_index = "22"
 video_smooth = "false"
 video_shader_enable = "false"
-video_font_size = "32.000000"
+video_font_size = "22.000000"
 fps_show = "false"
 
-menu_driver = "ozone"
-ozone_menu_color_theme = "1"
-menu_scale_factor = "1.500000"
+menu_driver = "xmb"
+menu_scale_factor = "0.750000"
+xmb_theme = "0"
+xmb_menu_color_theme = "8"
+xmb_shadows_enable = "true"
+xmb_alpha_factor = "85"
+menu_shader_pipeline = "2"
+menu_widget_scale_auto = "false"
+menu_widget_scale_factor = "0.850000"
 menu_swap_ok_cancel_buttons = "false"
 quit_press_twice = "false"
 menu_show_load_content_animation = "false"
@@ -368,7 +374,7 @@ RA_HARDCORE="${4:-0}"
 ANALOG_DPAD="${5:-0}"
 
 {
-	echo "=== UltraOS 0.4.4 Launch ==="
+	echo "=== UltraOS 0.4.5 Launch ==="
 	echo "DATE=$(date 2>/dev/null || echo '?')"
 	echo "SYS_ID=$SYS_ID"
 	echo "CORE_SPEC=$CORE_SPEC"
@@ -649,10 +655,10 @@ fi
 RA_CFG="/data/retroarch/retroarch.cfg"
 if [ ! -f "$RA_CFG" ]; then
 	cat > "$RA_CFG" <<'EOF'
-# UltraOS 0.4.4 - Configuracao base do RetroArch (editavel pelo usuario)
+# UltraOS 0.4.5 - Configuracao base do RetroArch (editavel pelo usuario)
 config_save_on_exit = "true"
-menu_driver = "ozone"
-ozone_menu_color_theme = "1"
+menu_driver = "xmb"
+menu_scale_factor = "0.750000"
 EOF
 fi
 

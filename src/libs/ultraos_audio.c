@@ -19,6 +19,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sound/asound.h>
+#include <sound/tlv.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,9 @@ typedef struct {
     char name[48];
     long min_val;
     long max_val;
+    int has_db;
+    long min_db; /* centi-dB (0.01 dB) */
+    long max_db; /* centi-dB (0.01 dB) */
     unsigned int count;
 } mixer_vol_t;
 
@@ -126,25 +130,44 @@ static void alloc_sfx(ultraos_sfx_t id, int ms) {
     g_sfx[id].samples = (int16_t *)calloc(frames * 2u, sizeof(int16_t));
 }
 
+static void normalize_sfx(sfx_buf_t *b, double target_peak) {
+    if (!b || !b->samples || b->frames == 0) return;
+    size_t total = b->frames * 2u;
+    int max_abs = 0;
+    for (size_t i = 0; i < total; i++) {
+        int v = abs((int)b->samples[i]);
+        if (v > max_abs) max_abs = v;
+    }
+    if (max_abs <= 0) return;
+    double scale = target_peak / (double)max_abs;
+    double norm_t = tanh(1.12);
+    for (size_t i = 0; i < total; i++) {
+        double x = (double)b->samples[i] * scale;
+        double s = tanh((x / 32767.0) * 1.12) / norm_t;
+        b->samples[i] = clamp_s16(s * 30500.0);
+    }
+}
+
 static void synthesize_all_sfx(void) {
-    /* 1. SFX_CAT_MOVE: Whoom suave e espacial (220 ms) */
+    /* 1. SFX_CAT_MOVE: Whoom suave e espacial com presenca media (220 ms) */
     alloc_sfx(SFX_CAT_MOVE, 220);
     if (g_sfx[SFX_CAT_MOVE].samples) {
         size_t n = g_sfx[SFX_CAT_MOVE].frames;
-        double ph_sub = 0.0, ph_l = 0.0, ph_r = 0.0;
+        double ph_sub = 0.0, ph_l = 0.0, ph_r = 0.0, ph_mid = 0.0;
         for (size_t i = 0; i < n; i++) {
             double t = (double)i / (double)n;
             double env = 0.5 * (1.0 - cos(2.0 * M_PI * t));
             env = pow(env, 0.72) * exp(-1.15 * t);
             double fsub = (t < 0.45) ? (95.0 + 60.0 * (t / 0.45)) : (155.0 - 40.0 * ((t - 0.45) / 0.55));
             ph_sub += 2.0 * M_PI * fsub / SFX_RATE;
+            ph_mid += 2.0 * M_PI * (420.0 + 180.0 * t) / SFX_RATE;
             ph_l   += 2.0 * M_PI * (320.0 + 55.0 * t) / SFX_RATE;
             ph_r   += 2.0 * M_PI * (324.0 + 52.0 * t) / SFX_RATE;
-            double sub = sin(ph_sub) * 0.56;
-            double air_l = sin(ph_l) * 0.14 + sin(ph_l * 1.5) * 0.05;
-            double air_r = sin(ph_r) * 0.14 + sin(ph_r * 1.5) * 0.05;
-            g_sfx[SFX_CAT_MOVE].samples[i * 2 + 0] = clamp_s16((sub + air_l) * env * 22000.0);
-            g_sfx[SFX_CAT_MOVE].samples[i * 2 + 1] = clamp_s16((sub + air_r) * env * 22000.0);
+            double sub = sin(ph_sub) * 0.48 + sin(ph_mid) * 0.24;
+            double air_l = sin(ph_l) * 0.22 + sin(ph_l * 1.5) * 0.14;
+            double air_r = sin(ph_r) * 0.22 + sin(ph_r * 1.5) * 0.14;
+            g_sfx[SFX_CAT_MOVE].samples[i * 2 + 0] = clamp_s16((sub + air_l) * env * 26000.0);
+            g_sfx[SFX_CAT_MOVE].samples[i * 2 + 1] = clamp_s16((sub + air_r) * env * 26000.0);
         }
     }
 
@@ -161,9 +184,9 @@ static void synthesize_all_sfx(void) {
             double f1 = 660.0 - 170.0 * t;
             ph1 += 2.0 * M_PI * f1 / SFX_RATE;
             ph2 += 2.0 * M_PI * 1320.0 / SFX_RATE;
-            double s = sin(ph1) * 0.62 + sin(ph2) * 0.18 * exp(-8.0 * t);
-            int16_t vl = clamp_s16(s * env * 19000.0);
-            int16_t vr = clamp_s16((s * 0.96 + sin(ph2 + 0.35) * 0.08 * exp(-8.0 * t)) * env * 19000.0);
+            double s = sin(ph1) * 0.62 + sin(ph2) * 0.22 * exp(-7.0 * t);
+            int16_t vl = clamp_s16(s * env * 26000.0);
+            int16_t vr = clamp_s16((s * 0.96 + sin(ph2 + 0.35) * 0.10 * exp(-7.0 * t)) * env * 26000.0);
             g_sfx[SFX_ITEM_MOVE].samples[i * 2 + 0] = vl;
             g_sfx[SFX_ITEM_MOVE].samples[i * 2 + 1] = vr;
         }
@@ -192,29 +215,31 @@ static void synthesize_all_sfx(void) {
                 r += v * (0.55 + pan * 0.45);
             }
             double tail = 1.0 - pow(t, 6.0);
-            g_sfx[SFX_CONFIRM].samples[i * 2 + 0] = clamp_s16(l * tail * 22000.0);
-            g_sfx[SFX_CONFIRM].samples[i * 2 + 1] = clamp_s16(r * tail * 22000.0);
+            g_sfx[SFX_CONFIRM].samples[i * 2 + 0] = clamp_s16(l * tail * 26000.0);
+            g_sfx[SFX_CONFIRM].samples[i * 2 + 1] = clamp_s16(r * tail * 26000.0);
         }
     }
 
-    /* 4. SFX_BACK: Woosh descendente suave (190 ms) */
+    /* 4. SFX_BACK: Woosh descendente suave com harmonico medio (190 ms) */
     alloc_sfx(SFX_BACK, 190);
     if (g_sfx[SFX_BACK].samples) {
         size_t n = g_sfx[SFX_BACK].frames;
-        double ph1 = 0.0, ph2 = 0.0;
+        double ph1 = 0.0, ph2 = 0.0, ph3 = 0.0;
         for (size_t i = 0; i < n; i++) {
             double sec = (double)i / SFX_RATE;
             double t = (double)i / (double)n;
             double atk = (sec < 0.008) ? (sec / 0.008) : 1.0;
-            double env = atk * exp(-3.1 * t) * (1.0 - pow(t, 4.0));
-            double f1 = 440.0 - 260.0 * t;
-            double f2 = 220.0 - 130.0 * t;
+            double env = atk * exp(-3.0 * t) * (1.0 - pow(t, 4.0));
+            double f1 = 440.0 - 240.0 * t;
+            double f2 = 220.0 - 110.0 * t;
+            double f3 = 820.0 - 380.0 * t;
             ph1 += 2.0 * M_PI * f1 / SFX_RATE;
             ph2 += 2.0 * M_PI * f2 / SFX_RATE;
-            double sl = sin(ph1) * 0.36 + sin(ph2) * 0.34;
-            double sr = sin(ph1 + 0.18) * 0.36 + sin(ph2) * 0.34;
-            g_sfx[SFX_BACK].samples[i * 2 + 0] = clamp_s16(sl * env * 20000.0);
-            g_sfx[SFX_BACK].samples[i * 2 + 1] = clamp_s16(sr * env * 20000.0);
+            ph3 += 2.0 * M_PI * f3 / SFX_RATE;
+            double sl = sin(ph1) * 0.40 + sin(ph2) * 0.24 + sin(ph3) * 0.18;
+            double sr = sin(ph1 + 0.18) * 0.40 + sin(ph2) * 0.24 + sin(ph3 + 0.12) * 0.18;
+            g_sfx[SFX_BACK].samples[i * 2 + 0] = clamp_s16(sl * env * 26000.0);
+            g_sfx[SFX_BACK].samples[i * 2 + 1] = clamp_s16(sr * env * 26000.0);
         }
     }
 
@@ -228,10 +253,10 @@ static void synthesize_all_sfx(void) {
             double env = sin(M_PI * t) * exp(-1.6 * t);
             ph1 += 2.0 * M_PI * 523.25 / SFX_RATE;
             ph2 += 2.0 * M_PI * 783.99 / SFX_RATE;
-            double sl = (sin(ph1) * 0.42 + sin(ph2) * 0.24) * env;
-            double sr = (sin(ph1 + 0.08) * 0.42 + sin(ph2 + 0.25) * 0.24) * env;
-            g_sfx[SFX_PULSE].samples[i * 2 + 0] = clamp_s16(sl * 21000.0);
-            g_sfx[SFX_PULSE].samples[i * 2 + 1] = clamp_s16(sr * 21000.0);
+            double sl = (sin(ph1) * 0.44 + sin(ph2) * 0.28) * env;
+            double sr = (sin(ph1 + 0.08) * 0.44 + sin(ph2 + 0.25) * 0.28) * env;
+            g_sfx[SFX_PULSE].samples[i * 2 + 0] = clamp_s16(sl * 26000.0);
+            g_sfx[SFX_PULSE].samples[i * 2 + 1] = clamp_s16(sr * 26000.0);
         }
     }
 
@@ -255,9 +280,13 @@ static void synthesize_all_sfx(void) {
                 l += s * (1.0 - pan * 0.5);
                 r += s * (0.6 + pan * 0.4);
             }
-            g_sfx[SFX_CHIME].samples[i * 2 + 0] = clamp_s16(l * 21000.0);
-            g_sfx[SFX_CHIME].samples[i * 2 + 1] = clamp_s16(r * 21000.0);
+            g_sfx[SFX_CHIME].samples[i * 2 + 0] = clamp_s16(l * 26000.0);
+            g_sfx[SFX_CHIME].samples[i * 2 + 1] = clamp_s16(r * 26000.0);
         }
+    }
+
+    for (int id = 0; id < SFX_COUNT; id++) {
+        normalize_sfx(&g_sfx[id], 30200.0);
     }
 }
 
@@ -266,6 +295,70 @@ static void log_audio(const char *msg) {
     if (!fp) return;
     fprintf(fp, "%s\n", msg);
     fclose(fp);
+}
+
+static void query_mixer_tlv(int fd, mixer_vol_t *ctl) {
+    unsigned int raw_tlv[2 + 16];
+    memset(raw_tlv, 0, sizeof(raw_tlv));
+    struct snd_ctl_tlv *tlv = (struct snd_ctl_tlv *)(void *)raw_tlv;
+    tlv->numid = ctl->numid;
+    tlv->length = 16u * (unsigned int)sizeof(unsigned int);
+    if (ioctl(fd, SNDRV_CTL_IOCTL_TLV_READ, tlv) < 0) return;
+    if (tlv->length < 16u) return;
+
+    unsigned int ttype = tlv->tlv[0];
+    if (ttype == SNDRV_CTL_TLVT_DB_SCALE) {
+        long min_db = (long)(int32_t)tlv->tlv[2];
+        long step = (long)(tlv->tlv[3] & 0xFFFFu);
+        long max_db = min_db + step * (ctl->max_val - ctl->min_val);
+        if (max_db > min_db) {
+            ctl->has_db = 1;
+            ctl->min_db = min_db;
+            ctl->max_db = max_db;
+        }
+    } else if (ttype == SNDRV_CTL_TLVT_DB_MINMAX ||
+               ttype == SNDRV_CTL_TLVT_DB_MINMAX_MUTE) {
+        long min_db = (long)(int32_t)tlv->tlv[2];
+        long max_db = (long)(int32_t)tlv->tlv[3];
+        if (max_db > min_db) {
+            ctl->has_db = 1;
+            ctl->min_db = min_db;
+            ctl->max_db = max_db;
+        }
+    }
+}
+
+static double pct_to_offset_db(int pct) {
+    /* Curva perceptual suave sobre [-45 dB .. 0 dB]: audivel desde 5%, sem salto no topo */
+    if (pct <= 0) return -120.0;
+    if (pct >= 100) return 0.0;
+    double u = (double)pct / 100.0;
+    return 45.0 * log10(0.10 + 0.90 * u);
+}
+
+static long pct_to_mixer_raw(const mixer_vol_t *ctl, int pct) {
+    long span = ctl->max_val - ctl->min_val;
+    if (span <= 0 || pct <= 0) return ctl->min_val;
+    if (pct >= 100) return ctl->max_val;
+    double offset_db = pct_to_offset_db(pct);
+    double frac;
+    if (ctl->has_db && ctl->max_db > ctl->min_db) {
+        double target_cdb = (double)ctl->max_db + offset_db * 100.0;
+        if (target_cdb < (double)ctl->min_db) target_cdb = (double)ctl->min_db;
+        frac = (target_cdb - (double)ctl->min_db) / (double)(ctl->max_db - ctl->min_db);
+    } else if (span >= 64) {
+        /* Fallback ES9018K2M sem TLV: registrador linear em dB (~127.5 dB para 0..255, ~96 dB para 0..100) */
+        double assumed_db = (span >= 200) ? 127.5 : 96.0;
+        frac = 1.0 + offset_db / assumed_db;
+    } else {
+        frac = pow((double)pct / 100.0, 0.35);
+    }
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    long raw = ctl->min_val + (long)llround(frac * (double)span);
+    if (raw < ctl->min_val) raw = ctl->min_val;
+    if (raw > ctl->max_val) raw = ctl->max_val;
+    return raw;
 }
 
 static void discover_mixer(void) {
@@ -341,6 +434,7 @@ static void discover_mixer(void) {
                 cand.min_val = info.value.integer.min;
                 cand.max_val = info.value.integer.max;
                 cand.count = (info.count > 0 && info.count <= 16) ? info.count : 1;
+                query_mixer_tlv(fd, &cand);
 
                 /* Insercao ordenada por prioridade (maior score primeiro) */
                 int pos = g_num_vol_ctls;
@@ -379,9 +473,16 @@ static void discover_mixer(void) {
     if (g_num_vol_ctls > 0) {
         snprintf(g_audio_info, sizeof(g_audio_info), "ES9018K2M · %s", g_vol_ctls[0].name);
         for (int k = 0; k < g_num_vol_ctls; k++) {
-            snprintf(lbuf, sizeof(lbuf), "ctl-selected[%d]: '%s' range=%ld..%ld count=%u score=%d",
-                     k, g_vol_ctls[k].name, g_vol_ctls[k].min_val, g_vol_ctls[k].max_val,
-                     g_vol_ctls[k].count, vol_scores[k]);
+            if (g_vol_ctls[k].has_db) {
+                snprintf(lbuf, sizeof(lbuf), "ctl-selected[%d]: '%s' range=%ld..%ld db=%ld..%ld count=%u score=%d",
+                         k, g_vol_ctls[k].name, g_vol_ctls[k].min_val, g_vol_ctls[k].max_val,
+                         g_vol_ctls[k].min_db, g_vol_ctls[k].max_db,
+                         g_vol_ctls[k].count, vol_scores[k]);
+            } else {
+                snprintf(lbuf, sizeof(lbuf), "ctl-selected[%d]: '%s' range=%ld..%ld db=none count=%u score=%d",
+                         k, g_vol_ctls[k].name, g_vol_ctls[k].min_val, g_vol_ctls[k].max_val,
+                         g_vol_ctls[k].count, vol_scores[k]);
+            }
             log_audio(lbuf);
         }
     } else {
@@ -407,10 +508,7 @@ static void apply_mixer_locked(int pct, int force_bounce) {
 
     for (int k = 0; k < g_num_vol_ctls; k++) {
         const mixer_vol_t *ctl = &g_vol_ctls[k];
-        long span = ctl->max_val - ctl->min_val;
-        long raw = ctl->min_val + (span * (long)pct + 50L) / 100L;
-        if (raw < ctl->min_val) raw = ctl->min_val;
-        if (raw > ctl->max_val) raw = ctl->max_val;
+        long raw = pct_to_mixer_raw(ctl, pct);
 
         if (force_bounce) {
             /* Forca cache miss no regmap do driver es9018k2m (chip acorda em 0 dB) */
@@ -718,9 +816,9 @@ static void *audio_thread_fn(void *arg) {
             }
         }
 
-        float mode_gain = (sfx_mode == 1) ? 0.42f : 0.88f;
-        /* Se nao houver mixer hardware, aplica escala de volume por software */
-        float sw_gain = (g_num_vol_ctls > 0) ? 1.0f : ((float)vol_pct / 100.0f);
+        float mode_gain = (sfx_mode == 1) ? 0.55f : 1.0f;
+        /* Se nao houver mixer hardware, aplica a mesma curva perceptual de volume por software */
+        float sw_gain = (g_num_vol_ctls > 0) ? 1.0f : (float)pow(10.0, pct_to_offset_db(vol_pct) / 20.0);
         write_sfx_pcm(pcm_fd, pcm_fmt, pcm_rate, &g_sfx[sfx], mode_gain * sw_gain);
     }
 
@@ -741,7 +839,7 @@ int ultraos_audio_init(int offline) {
 
     FILE *fp = fopen("/run/ultraos-audio.log", "w");
     if (fp) {
-        fprintf(fp, "UltraOS 0.3 ALSA init\n");
+        fprintf(fp, "UltraOS 0.4.5 ALSA init\n");
         fclose(fp);
     }
 
