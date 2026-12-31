@@ -54,7 +54,7 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 3 — Primeiro Boot Mínimo no microSD (Modo 1) *(Boot gráfico/evdev validado; Wi-Fi/SSH pendente em `a0.2`/Fase 2B+4)*
+## Fase 3 — Primeiro Boot Mínimo no microSD (Modo 1) *(Boot gráfico/evdev validado; Wi-Fi/SSH pendente em `0.2`/Fase 2B+4)*
 
 **Objetivo:** iniciar o UltraOS **100% pelo cartão microSD**, sem realizar nenhuma escrita no eMMC.
 
@@ -62,32 +62,32 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
   - ✅ `boot/boot.cmd` compilado em `boot.scr` no cartão microSD (com ajuste de 60.01 Hz no DTB via `fdt set`).
   - ✅ `initrd` próprio montando explicitamente o cartão microSD (validando `0 SETORES` escritos em `mmcblk0` e `mmcblk0p2` desmontada).
   - ✅ Tela inicial renderizada corretamente em **1600×1440** (rotação 270°), leitura completa de botões/analógico TMR (`evdev`), brilho, reboot/poweroff e retorno ao stock ao remover o cartão.
-  - ⏳ Conexão Wi-Fi (`bcmdhd.ko` + `wpa_supplicant`) e SSH ativos (planejado na base `a0.3` / Buildroot).
+  - ⏳ Conexão Wi-Fi (`bcmdhd.ko` + `wpa_supplicant`) e SSH ativos (planejado na base `0.3` / Buildroot).
 - **Critério de conclusão:** boot real e controles concluídos; resta ativar Wi-Fi + SSH sobre a base Buildroot.
 
 ---
 
-## Fase 4 — Subsistemas de Hardware (HAL e Daemons) *(Áudio DAC, Deep Sleep e persistência `a0.2` prontos localmente)*
+## Fase 4 — Subsistemas de Hardware (HAL e Daemons) *(Áudio DAC, Deep Sleep e persistência `0.2` prontos localmente)*
 
 **Objetivo:** entregar abstrações estáveis e eficientes para todo o hardware do GKD 350H Ultra.
 
 - **Entregáveis:**
-  - Pilha gráfica KMSDRM com rotação via `librga` + aceleração Mali (`libmali` GLES/EGL/Vulkan) *(previsto em `a0.3`)*.
-  - 🟡 Subsistema de áudio ALSA direto (`src/libs/ultraos_audio.c`) para o DAC **ESS ES9018K2M** — descoberta de mixer, unmute, auto-release de 1,5 s e restauração automática de volume no *wake* implementados em `a0.2` *(aguardando teste em hardware real)*.
-  - 🟡 Energia/botões: controle de brilho, leitura de bateria, *deep sleep* com *cooldown* de `KEY_POWER` (1,25 s), monitoramento térmico (`thermal_zone0`) e perfis de CPU (`policy0`/`policy4`) implementados em `a0.2` *(aguardando teste em hardware real)*.
+  - Pilha gráfica KMSDRM com rotação via `librga` + aceleração Mali (`libmali` GLES/EGL/Vulkan) *(previsto em `0.3`)*.
+  - 🟡 Subsistema de áudio ALSA direto (`src/libs/ultraos_audio.c`) para o DAC **ESS ES9018K2M** — descoberta de mixer, unmute, auto-release de 1,5 s e restauração automática de volume no *wake* implementados em `0.2` *(aguardando teste em hardware real)*.
+  - 🟡 Energia/botões: controle de brilho, leitura de bateria, *deep sleep* com *cooldown* de `KEY_POWER` (1,25 s), monitoramento térmico (`thermal_zone0`) e perfis de CPU (`policy0`/`policy4`) implementados em `0.2` *(aguardando teste em hardware real)*.
   - 🟡 Persistência segura em microSD FAT32 único (`/boot/ultraos-data` → `/data` e `/boot` → `/mnt/sd`, com remount RO limpo no `rcK`).
   - Suporte a Bluetooth (`ap6611s`/Broadcom), vibração (`FF_RUMBLE`), modo USB gadget (MTP/UMS/ADB opcional) e saída de vídeo externa (HDMI / USB-C DP).
 - **Critério de conclusão:** bateria, sono/retorno, áudio Hi-Fi, rede, brilho e vídeo 60 Hz validados em testes prolongados no microSD.
 
 ---
 
-## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell XMB `a0.2` pronto localmente)*
+## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell XMB `0.2` pronto localmente)*
 
 **Objetivo:** entregar a experiência completa do **UltraOS v1.0** em **1600×1440 (10:9)**, 100% navegável por botões físicos (sem touchscreen).
 
 - **Entregáveis:**
-  - 🟡 Shell/UI **XMB Tactile Anodized Hi-Fi** (`src/ui/ultraos-xmb.c`) com **5 categorias limpas** (`Jogos` com `PICO-8` integrado nas plataformas, `Ports`, `Música`, `Conquistas`, `Sistema`), fontes anti-aliased PT-BR (`tools/build/gen-font-header.py`), **2 ondas assíncronas estilo PSP**, Menu Rápido (`HOME`), favoritos e **Diagnóstico & Controles** integrados — implementado e validado em preview offline na `a0.2` *(versão GLES 2.0/RGA 60 fps em `a0.3`)*.
-  - 🟡 Sistema de **SFX estilo PS5** (*whoom*, *tik-bloom*, *zhoom*, *woosh*, *pulse*, *chime*) sintetizados em memória com volume/mudo independente e liberação limpa do ALSA — implementado em `a0.2`.
+  - 🟡 Shell/UI **XMB Tactile Anodized Hi-Fi** (`src/ui/ultraos-xmb.c`) com **5 categorias limpas** (`Jogos` com `PICO-8` integrado nas plataformas, `Ports`, `Música`, `Conquistas`, `Sistema`), fontes anti-aliased PT-BR (`tools/build/gen-font-header.py`), **2 ondas assíncronas estilo PSP**, Menu Rápido (`HOME`), favoritos e **Diagnóstico & Controles** integrados — implementado e validado em preview offline na `0.2` *(versão GLES 2.0/RGA 60 fps em `0.3`)*.
+  - 🟡 Sistema de **SFX estilo PS5** (*whoom*, *tik-bloom*, *zhoom*, *woosh*, *pulse*, *chime*) sintetizados em memória com volume/mudo independente e liberação limpa do ALSA — implementado em `0.2`.
   - Menus de sistema (Wi-Fi, Bluetooth, Áudio/DAC `ES9018K2M`, Tema e ondas PSP, SFX, Energia/Sleep, Armazenamento microSD e Atualizações).
   - **Player de Música Hi-Fi** limpo com suporte a PCM Hi-Res/FLAC/WAV/ALAC/OGG/MP3/DSD, *gapless* e osciloscópio leve.
   - Integração de emuladores até **Saturn, Dreamcast e N64** (mais NDS, PSP e clássicos 8/16/32-bit), **PICO-8** (integrado em `Jogos`: cartuchos + Splore), **RetroAchievements** e **Ports** (PortMaster + camada `armhf` 32-bit).

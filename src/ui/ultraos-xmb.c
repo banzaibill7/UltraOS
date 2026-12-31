@@ -1,5 +1,5 @@
 /*
- * UltraOS a0.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
@@ -1027,7 +1027,7 @@ static void scan_all_media(app_t *st) {
         g_platforms[7].count = 65;
         g_platforms[8].count = 88;
         st->port_count = 1;
-        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (chega na fase a0.3)");
+        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (chega na fase 0.3)");
         st->port_files[0].is_action = 1;
         st->music_count = 1;
         copy_str(st->music_files[0].name, MAX_NAME, "Testar DAC ESS ES9018K2M");
@@ -1047,7 +1047,7 @@ static void scan_all_media(app_t *st) {
     }
 
     st->port_count = 1;
-    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase a0.3)");
+    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase 0.3)");
     st->port_files[0].is_action = 1;
     int pc = scan_folder("/mnt/sd/ports", st->port_files + 1, MAX_FILES - 1, 2);
     st->port_count += pc;
@@ -1205,9 +1205,9 @@ static void draw_psp_waves(uint32_t *dst, double t, int wave_mode, float boost) 
 }
 
 static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float peak) {
-    /* Modulo 1: Texto gravado ULTRAOS + carimbo a0.2 */
+    /* Modulo 1: Texto gravado ULTRAOS + carimbo 0.2 */
     draw_utf8_centered(dst, &UF_XL, 46, 36, 326, 56, "ULTRAOS", RGB(22, 26, 33));
-    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "a0.2 · GKD ULTRA", RGB(42, 48, 56));
+    draw_utf8_centered(dst, &UF_SM, 46, 86, 326, 26, "0.2 · GKD ULTRA", RGB(42, 48, 56));
 
     /* Modulo 2: Barra espectral LED de 8 segmentos */
     const uint32_t spec[8] = {
@@ -1233,7 +1233,7 @@ static void draw_header_dynamic(uint32_t *dst, const app_t *st, double t, float 
         fill_rect(dst, 938 + i * 9, 108 - h, 4, h, RGB(58, 126, 102));
     }
 
-    /* Modulo 4: Wi-Fi (aguardando a0.3), Bateria, Volume e Relogio */
+    /* Modulo 4: Wi-Fi (aguardando 0.3), Bateria, Volume e Relogio */
     for (int i = 0; i < 4; i++) {
         int bh = 12 + i * 8;
         fill_rect(dst, 1122 + i * 12, 90 - bh, 7, bh, RGB(68, 78, 92));
@@ -1438,7 +1438,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         char oled[96];
         snprintf(oled, sizeof(oled), "%s · %s", p->core_hint, p->meta);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
-        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "RetroAchievements: Aguardando Wi-Fi (a0.3)", RGB(174, 186, 202));
+        draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "RetroAchievements: Aguardando Wi-Fi (0.3)", RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, 0);
         return;
     }
@@ -1466,7 +1466,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         snprintf(oled, sizeof(oled), "%s · %s", p->badge, p->meta);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, oled, RGB(110, 247, 178));
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668,
-                  p->is_pico8 ? "PICO-8 integrado em Jogos · .p8 / .p8.png" : "RetroAchievements: 0/0 (Wi-Fi em a0.3)",
+                  p->is_pico8 ? "PICO-8 integrado em Jogos · .p8 / .p8.png" : "RetroAchievements: 0/0 (Wi-Fi em 0.3)",
                   RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, p->count > 0 ? 12 : 4);
     } else if (st->cat == CAT_PORTS) {
@@ -1482,7 +1482,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "Ports & PortMaster", RGB(240, 246, 252));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222), t);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
-        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM a0.3", RGB(110, 247, 178));
+        draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "AARCH64 · ARMHF LIB32 EM 0.3", RGB(110, 247, 178));
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, "Itens detectados no cartão:", RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->port_count > 1) ? 14 : 6);
     } else if (st->cat == CAT_MUSICA) {
@@ -1500,7 +1500,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76, "ALSA DIRETO · 48 KHZ · BIT-PERFECT", RGB(110, 247, 178));
         char vline[64];
-        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em a0.3", st->cfg.volume_pct);
+        snprintf(vline, sizeof(vline), "Volume DAC: %d%% · Player FLAC em 0.3", st->cfg.volume_pct);
         draw_utf8(dst, &UF_SM, rx + 40, ry + 668, vline, RGB(174, 186, 202));
         draw_led_meter(dst, rx + 36, ry + 706, rw - 72, 24, (st->cfg.volume_pct * 24 + 50) / 100);
     } else if (st->cat == CAT_CONQUISTAS) {
@@ -1511,12 +1511,12 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st, double t) {
                       cur_sel == 0, RGB(250, 204, 21));
         draw_list_row(dst, lx, ly + (rh + gap), lw, rh,
                       "Conta & Sincronização",
-                      "Em a0.3",
+                      "Em 0.3",
                       cur_sel == 1, RGB(155, 107, 255));
         draw_utf8(dst, &UF_LG, rx + 36, ry + 32, "RetroAchievements", RGB(240, 246, 252));
         draw_showcase_art(dst, rx + 36, ry + 98, rw - 72, 430,
                           st->cfg.ra_mode ? "HARD" : "SOFT",
-                          "Wi-Fi + login chegam na fase a0.3",
+                          "Wi-Fi + login chegam na fase 0.3",
                           RGB(250, 204, 21), t);
         draw_bevel_panel(dst, rx + 36, ry + 558, rw - 72, 76, 12, RGB(8, 14, 18), 255);
         draw_utf8_centered(dst, &UF_SM, rx + 44, ry + 558, rw - 88, 76,
@@ -1656,7 +1656,7 @@ static void draw_kv_card(uint32_t *dst, int x, int y, int w, const char *k, cons
 }
 
 static void draw_diag_view(uint32_t *dst, const app_t *st) {
-    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS a0.2", RGB(236, 244, 252));
+    draw_utf8(dst, &UF_LG, 54, 186, "DIAGNÓSTICO & CONTROLES  //  ULTRAOS 0.2", RGB(236, 244, 252));
     fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
     fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
     fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
@@ -2165,7 +2165,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             show_toast(st, added ? "★ Adicionado aos favoritos" : "Removido dos favoritos", 1.5);
         } else if (a_edge && st->rom_count > 0) {
             ultraos_audio_play(SFX_CONFIRM);
-            show_toast(st, "Emulador/core será ativado na fase a0.3", 2.0);
+            show_toast(st, "Emulador/core será ativado na fase 0.3", 2.0);
         }
         return;
     }
@@ -2196,14 +2196,14 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             open_platform_roms(st, st->sel[CAT_JOGOS]);
         } else if (st->cat == CAT_PORTS) {
             ultraos_audio_play(SFX_CONFIRM);
-            show_toast(st, "PortMaster chega na base a0.3", 1.8);
+            show_toast(st, "PortMaster chega na base 0.3", 1.8);
         } else if (st->cat == CAT_MUSICA) {
             if (st->sel[CAT_MUSICA] == 0) {
                 ultraos_audio_play_demo();
                 show_toast(st, "Tocando demo PS5 no DAC ES9018K2M", 2.0);
             } else {
                 ultraos_audio_play(SFX_CONFIRM);
-                show_toast(st, "Player FLAC/DSD bit-perfect na a0.3", 2.0);
+                show_toast(st, "Player FLAC/DSD bit-perfect na 0.3", 2.0);
             }
         } else if (st->cat == CAT_CONQUISTAS) {
             if (st->sel[CAT_CONQUISTAS] == 0) {
@@ -2212,7 +2212,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 ultraos_audio_play(SFX_CONFIRM);
             } else {
                 ultraos_audio_play(SFX_ITEM_MOVE);
-                show_toast(st, "Wi-Fi + RetroAchievements em a0.3", 1.8);
+                show_toast(st, "Wi-Fi + RetroAchievements em 0.3", 1.8);
             }
         } else if (st->cat == CAT_SISTEMA) {
             int s = st->sel[CAT_SISTEMA];

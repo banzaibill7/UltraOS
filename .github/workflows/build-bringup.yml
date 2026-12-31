@@ -53,7 +53,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
-          TAG="${VERSION}-bringup1"
+          TAG="${VERSION}"
           ZIP="out/ultraos-${VERSION}-sd-p1.zip"
           SHA_ZIP="$(sha256sum "$ZIP" | awk '{print $1}')"
           printf '%s\n' \

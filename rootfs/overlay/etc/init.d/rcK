@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS a0.2 - Encerramento limpo (BusyBox rcK)
+# UltraOS 0.2 - Encerramento limpo (BusyBox rcK)
 
 sync
 umount /mnt/sd 2>/dev/null || true

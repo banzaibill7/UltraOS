@@ -1,4 +1,4 @@
-# UltraOS a0.2 — Container reprodutivel de build (Fase 2 / 3A / XMB)
+# UltraOS 0.2 — Container reprodutivel de build (Fase 2 / 3A / XMB)
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive

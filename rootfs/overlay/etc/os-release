@@ -1,5 +1,5 @@
 NAME="UltraOS"
-VERSION="a0.2"
+VERSION="0.2"
 ID=ultraos
-PRETTY_NAME="UltraOS a0.2 (GKD 350H Ultra)"
+PRETTY_NAME="UltraOS 0.2 (GKD 350H Ultra)"
 HOME_URL="https://github.com/banzaibill7/UltraOS"
