@@ -38,28 +38,32 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 2 / 3A — Cadeia de Boot 100% microSD, Build e Bring-up `a0.1` *(em andamento)*
+## Fase 2 / 3A — Cadeia de Boot 100% microSD, Build e Bring-up `a0.1` *(Concluída e validada em hardware real — `a0.1`)*
 
 **Objetivo:** montar o pipeline de compilação cruzada `aarch64` reprodutível e gerar o pacote inicial de boot **Modo 1** com interface **Tactile Anodized Hi-Fi** e testador de botões.
 
-- **Entregáveis:**
-  - `boot/boot.cmd` real + `tools/build/mkboot.py` (validação de apóstrofos e CRC32) gerando `boot.scr` e `initrd.uimg`.
-  - `boot/initrd/init` montando `mmcblk0p1` estritamente RO (`/stock`) sem jamais montar `mmcblk0p2`, com *fallback* seguro para o stock.
-  - Overlay mínimo (`rootfs/overlay/`) e binário nativo C `src/ui/ultraos-bringup.c` (2 ondas PSP, leitura OLED de `thermal_zone0`, bateria, prova de 0 escritas no eMMC, testador `evdev` e atalhos de brilho/reboot/poweroff).
-  - `tools/build/Dockerfile`, `tools/build/build-bringup.sh` e `buildroot/configs/ultraos_gkd350h_ultra_defconfig`.
-- **Critério de conclusão:** `make build-boot` e `make test-bringup-host` aprovados + pacote `out/sd-p1/` pronto para gravação no microSD.
+- **Entregáveis concluídos:**
+  - `boot/boot.cmd` real + `tools/build/mkboot.py` (cabeçalho stock `IH_ARCH_ARM=2` + `0xFFFFFFFF`, validação de apóstrofos e CRC32) gerando `boot.scr` e `initrd.uimg`.
+  - `boot/initrd/init` montando `mmcblk0p1` estritamente RO (`/stock`) sem jamais montar `mmcblk0p2`, com *fallback* seguro para o stock e symlinks relativos do BusyBox no `rootfs.squashfs`.
+  - Overlay mínimo (`rootfs/overlay/`) e binário nativo C `src/ui/ultraos-bringup.c` (2 ondas PSP, leitura OLED de `thermal_zone0`, bateria, prova de 0 escritas no eMMC, varredura `evdev` `event0..7` ignorando `gsensor`, blit linear 270° em `/dev/fb0` e atalhos de brilho/reboot/poweroff).
+  - `tools/build/Dockerfile`, `tools/build/build-bringup.sh`, alvo `make package-bringup`, `buildroot/configs/ultraos_gkd350h_ultra_defconfig` e publicação automatizada via `.github/workflows/build-bringup.yml` na pré-release **`a0.1-bringup1`**.
+- **Validação real no GKD 350H Ultra:**
+  - Boot 100% via microSD FAT32 MBR (`Flags: boot, lba`) concluído com sucesso.
+  - `0 SETORES` escritos no eMMC, `/stock` montado RO, display `1600×1440 @ 60.01 Hz` (rotação 270°) com 2 ondas PSP fluidas, telemetria (`thermal_zone0`, bateria), todos os botões físicos + analógico TMR, `MENU+VOL+/-` (brilho), `SEL+STA` 1 s (reboot limpo), `POWER` 2 s (desligamento limpo) e retorno imediato ao ROCKNIX ao remover o cartão.
+- **Critério de conclusão:** `make build-boot`, `make test-bringup-host`, CI GitHub Actions e primeiro boot real aprovados ✅.
 
 ---
 
-## Fase 3 — Primeiro Boot Mínimo no microSD (Modo 1)
+## Fase 3 — Primeiro Boot Mínimo no microSD (Modo 1) *(Boot gráfico/evdev validado; Wi-Fi/SSH pendente em `a0.2`/Fase 2B+4)*
 
 **Objetivo:** iniciar o UltraOS **100% pelo cartão microSD**, sem realizar nenhuma escrita no eMMC.
 
 - **Entregáveis:**
-  - `boot/boot.cmd` compilado em `boot.scr` no cartão microSD (com opção de ajuste de 60 Hz no DTB via `fdt set`).
-  - `initrd` próprio montando explicitamente o cartão microSD (validando que `mmcblk0` permanece desmontado).
-  - Tela inicial renderizada corretamente em **1600×1440** (rotação 270°), teste de leitura de botões (`evdev`) e conexão Wi-Fi + SSH ativos.
-- **Critério de conclusão:** aparelho dá boot no UltraOS a partir do microSD, responde por SSH e volta ao stock imediatamente ao remover o cartão.
+  - ✅ `boot/boot.cmd` compilado em `boot.scr` no cartão microSD (com ajuste de 60.01 Hz no DTB via `fdt set`).
+  - ✅ `initrd` próprio montando explicitamente o cartão microSD (validando `0 SETORES` escritos em `mmcblk0` e `mmcblk0p2` desmontada).
+  - ✅ Tela inicial renderizada corretamente em **1600×1440** (rotação 270°), leitura completa de botões/analógico TMR (`evdev`), brilho, reboot/poweroff e retorno ao stock ao remover o cartão.
+  - ⏳ Conexão Wi-Fi (`bcmdhd.ko` + `wpa_supplicant`) e SSH ativos (planejado na camada `a0.2` / Fase 2B+4).
+- **Critério de conclusão:** boot real e controles concluídos; resta ativar Wi-Fi + SSH sobre a base Buildroot.
 
 ---
 

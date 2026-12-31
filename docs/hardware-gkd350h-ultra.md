@@ -53,13 +53,15 @@ Nota do perfil stock: `SLOW_CORES` costuma apontar para os núcleos `0-3` (A53) 
 ### Ordem de Boot Observada e `boot.scr` Stock
 
 - No U-Boot gravado no eMMC: `boot_targets=mmc1 mmc0 mtd2 mtd1 mtd0 usb0 pxe dhcp` e `bootdelay=0`.
-- Variáveis fornecidas pelo U-Boot: `${devtype}`, `${devnum}`, `${distro_bootpart}`, `${kernel_addr_r}`, `${fdt_addr_r}`, `${ramdisk_addr_r}`, `${pxefile_addr_r}`.
+- Variáveis e endereços confirmados no ambiente do U-Boot da unidade: `kernel_addr_r=0x40400000`, `scriptaddr=0x40500000`, `pxefile_addr_r=0x40600000`, `fdt_addr_r=0x48300000`, `ramdisk_addr_r=0x4a200000` (além de `${devtype}`, `${devnum}`, `${distro_bootpart}`).
+- **Formato obrigatório do `boot.scr` (verificado no cabeçalho stock `/flash/boot.scr`):** `ih_os = 5` (`IH_OS_LINUX`), `ih_arch = 2` (`IH_ARCH_ARM`), `ih_type = 6` (`IH_TYPE_SCRIPT`), `ih_comp = 0` e tabela de script `[len_be32][0xFFFFFFFF]` (aplicado em [`tools/build/mkboot.py`](../tools/build/mkboot.py)).
+- **Requisito real da partição de boot no microSD:** tabela **MBR** (`msdos`), partição 1 `FAT32` com a flag **`boot`** ativada (`parted -s /dev/mmcblk1 set 1 boot on` → `Flags: boot, lba`).
 - Lógica real do `/flash/boot.scr` (confirmada na unidade):
   - `hdmi_detect = "1"` → `rk3576-gkd-atom-hdmi.dtb` (`fbcon=rotate:0`).
   - `hdmi_detect = "2"` → `rk3576-gkd-atom-usbdp.dtb` (`fbcon=rotate:0`).
   - senão → `rk3576-gkd-atom.dtb` (`fbcon=rotate:3`, painel interno `1440×1600` rotacionado 270°).
 - **Restrição crítica do U-Boot 2017.09:** apenas **1 condição por `if`** e **ZERO apóstrofos (`'`) fora de linhas de comentário `#`** (um único apóstrofo em `echo` trava o U-Boot no logo).
-- Na prática, o U-Boot do eMMC procura **`boot.scr` no microSD antes do eMMC**.
+- Na prática, o U-Boot do eMMC procura **`boot.scr` no microSD antes do eMMC** (`boot_scripts=boot.scr.uimg boot.scr`, `boot_prefixes=/ /boot/`).
 - Porém, o BootROM/SPL **não** executa um U-Boot alternativo gravado apenas no cartão microSD quando o bootloader do eMMC está ausente ou corrompido — apenas o bootloader do eMMC inicia o aparelho.
 - **Atenção sobre `mmcblk`:** no kernel stock, os aliases do Device Tree fixam `mmc0` = eMMC e `mmc1` = microSD. O initramfs embutido no `Image` stock monta `/dev/mmcblk0p1` e `p2` pelo nome fixo; por isso o UltraOS usa `initrd` próprio (`rdinit=/ultraos/init`) identificando explicitamente `ultraos.disk=mmcblkN`.
 
