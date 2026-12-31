@@ -1,10 +1,10 @@
 /*
- * UltraOS 0.4.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.4.3 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
- *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores selecionaveis)
- *   - Wayland sob demanda (seatd + sway transform 270 + MALI_WAYLAND_AFBC=0) com fallback KMS + atalhos UDP + shaders LCD3x/CRT
+ *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores 32/64-bit + fallback automatico)
+ *   - Wayland sob demanda (seatd + sway transform 270 + MALI_WAYLAND_AFBC=0) com fallback KMS + console oculto + atalhos UDP + shaders LCD3x/CRT
  *   - Wi-Fi nativo (bcmdhd RO + wpa_supplicant + iw + udhcpc), Teclado Virtual (OSK) e OTA atomico
  *   - Fontes anti-aliased PT-BR geradas por tools/build/gen-font-header.py
  *   - 2 ondas assincronas estilo PSP (#4adede + #ff9f43->#9b6bff) em loop row-major otimizado
@@ -15,7 +15,7 @@
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.4.2"
+#define ULTRAOS_VER "0.4.3"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
@@ -366,6 +366,22 @@ static int write_int_file(const char *path, int val) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%d\n", val);
     return write_text_file(path, buf);
+}
+
+static void silence_console_tty(int tty_fd) {
+    static const char clr_seq[] = "\033[?25l\033[0;30;40m\033[2J\033[3J\033[H";
+    (void)write_text_file("/proc/sys/kernel/printk", "0 0 0 0\n");
+    if (tty_fd >= 0) {
+        ssize_t wr = write(tty_fd, clr_seq, sizeof(clr_seq) - 1);
+        (void)wr;
+    } else {
+        int fd = open("/dev/tty1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t wr = write(fd, clr_seq, sizeof(clr_seq) - 1);
+            (void)wr;
+            close(fd);
+        }
+    }
 }
 
 static void show_toast(app_t *st, const char *msg, double dur_sec) {
@@ -3674,7 +3690,9 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
         *fb_fd = -1;
     }
     if (*tty_fd >= 0) {
+        silence_console_tty(*tty_fd);
         ioctl(*tty_fd, KDSETMODE, KD_TEXT);
+        silence_console_tty(*tty_fd);
         close(*tty_fd);
         *tty_fd = -1;
     }
@@ -3700,6 +3718,13 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
         if (pwr_fd >= 0) close(pwr_fd);
         if (vol_fd >= 0) close(vol_fd);
         if (joy_fd >= 0) close(joy_fd);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 2) close(devnull);
+        }
         char *const argv[] = {
             (char *)"/usr/bin/ultraos-launch",
             (char *)p->dir,
@@ -3869,7 +3894,10 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
     /* 6. Readquire TTY, framebuffer e evdev */
     usleep(40000);
     *tty_fd = open("/dev/tty0", O_RDWR);
-    if (*tty_fd >= 0) ioctl(*tty_fd, KDSETMODE, KD_GRAPHICS);
+    if (*tty_fd >= 0) {
+        silence_console_tty(*tty_fd);
+        ioctl(*tty_fd, KDSETMODE, KD_GRAPHICS);
+    }
 
     *fb_fd = open("/dev/fb0", O_RDWR);
     if (*fb_fd < 0) return -1;
@@ -3888,6 +3916,7 @@ static int run_game_session(app_t *st, int *tty_fd, int *fb_fd, uint8_t **fb, si
         *fb_fd = -1;
         return -1;
     }
+    memset(*fb, 0, *fb_size);
 
     open_input_devices(ev_fds, ev_is_joy);
     drain_events(ev_fds, 8);
@@ -4016,6 +4045,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    int devnull_main = open("/dev/null", O_WRONLY);
+    if (devnull_main >= 0) {
+        dup2(devnull_main, 1);
+        dup2(devnull_main, 2);
+        if (devnull_main > 2) close(devnull_main);
+    }
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
@@ -4032,7 +4068,10 @@ int main(int argc, char **argv) {
     scan_all_media(&st);
 
     int tty_fd = open("/dev/tty0", O_RDWR);
-    if (tty_fd >= 0) ioctl(tty_fd, KDSETMODE, KD_GRAPHICS);
+    if (tty_fd >= 0) {
+        silence_console_tty(tty_fd);
+        ioctl(tty_fd, KDSETMODE, KD_GRAPHICS);
+    }
 
     int fb_fd = open("/dev/fb0", O_RDWR);
     if (fb_fd < 0) {
@@ -4214,7 +4253,12 @@ int main(int argc, char **argv) {
         munmap(fb, fb_size);
     }
     if (fb_fd >= 0) close(fb_fd);
-    if (tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
+    if (tty_fd >= 0) {
+        silence_console_tty(tty_fd);
+        ioctl(tty_fd, KDSETMODE, KD_TEXT);
+        silence_console_tty(tty_fd);
+        close(tty_fd);
+    }
     ultraos_audio_shutdown();
 
     if (do_reboot || do_poweroff) {

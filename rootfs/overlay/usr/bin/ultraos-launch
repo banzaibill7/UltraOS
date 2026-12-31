@@ -1,16 +1,27 @@
 #!/bin/sh
-# UltraOS 0.4.2 - Launcher de emulacao (Hibrido RO sobre /stock)
+# UltraOS 0.4.3 - Launcher de emulacao (Hibrido RO sobre /stock)
 # Uso: ultraos-launch <sys_id> <core_spec> <rom_path> <ra_hardcore_0_1> <analog_dpad_0_1>
 #
 # Garantia de seguranca: nenhuma escrita no eMMC (/stock e estritamente RO).
 # Configs, saves, states, BIOS, screenshots e logs ficam 100% no microSD (/data e /mnt/sd).
 
+exec >/dev/null 2>&1
+
 LOG="/data/ultraos-launch.log"
+RA_RUN_LOG="/tmp/ultraos-ra-run.log"
 ACTIVE_SHADER_FILE="/run/ultraos/active-shader.path"
 USER_QUIT_FILE="/run/ultraos/user-quit"
 SEATD_PID=""
 SWAY_PID=""
 WAYLAND_OK=0
+CORE_BITS="64"
+RA_BIN="/stock/usr/bin/retroarch"
+RA_LD_PATH="/stock/usr/lib/mali:/stock/usr/lib/glesonly:/stock/usr/lib:/stock/usr/lib/pulseaudio"
+
+clear_tty() {
+	echo "0 0 0 0" > /proc/sys/kernel/printk 2>/dev/null || true
+	printf '\033[?25l\033[0;30;40m\033[2J\033[3J\033[H' > /dev/tty1 2>/dev/null || true
+}
 
 stop_wayland() {
 	had_wl=0
@@ -64,6 +75,7 @@ dump_wayland_logs() {
 switch_to_kms_fallback() {
 	dump_wayland_logs
 	stop_wayland
+	clear_tty
 	WAYLAND_OK=0
 	unset WAYLAND_DISPLAY XDG_SESSION_TYPE MALI_DEFAULT_DISPLAY
 	export EGL_PLATFORM="gbm"
@@ -109,9 +121,52 @@ should_fallback_kms() {
 	return 1
 }
 
+pick_retroarch_for_core() {
+	core_file="$1"
+	elf_hdr="$(hexdump -n 5 -e '5/1 "%02x"' "$core_file" 2>/dev/null || true)"
+	if [ "$elf_hdr" = "7f454c4601" ]; then
+		if [ -x /stock/usr/bin/retroarch32 ]; then
+			CORE_BITS="32"
+			RA_BIN="/stock/usr/bin/retroarch32"
+			RA_LD_PATH="/stock/usr/lib32/mali:/stock/usr/lib32/glesonly:/stock/usr/lib32:/stock/usr/lib32/pulseaudio"
+			return 0
+		fi
+		echo "AVISO: core 32-bit ($core_file) requer /stock/usr/bin/retroarch32 (ausente)" >> "$LOG"
+		return 1
+	fi
+	if [ -x /stock/usr/bin/retroarch ]; then
+		CORE_BITS="64"
+		RA_BIN="/stock/usr/bin/retroarch"
+		RA_LD_PATH="/stock/usr/lib/mali:/stock/usr/lib/glesonly:/stock/usr/lib:/stock/usr/lib/pulseaudio"
+		return 0
+	fi
+	echo "AVISO: /stock/usr/bin/retroarch ausente" >> "$LOG"
+	return 1
+}
+
+fallback_cores_for_sys() {
+	case "$1" in
+		gba) echo "mgba_libretro.so vba_next_libretro.so vbam_libretro.so beetle_gba_libretro.so gpsp_libretro.so mgba_rumble_libretro.so" ;;
+		gb|gbc) echo "gambatte_libretro.so sameboy_libretro.so tgbdual_libretro.so gearboy_libretro.so" ;;
+		psx) echo "swanstation_libretro.so duckstation_libretro.so pcsx_rearmed_libretro.so pcsx_rearmed32_libretro.so beetle_psx_libretro.so" ;;
+		snes) echo "snes9x_libretro.so snes9x2010_libretro.so bsnes_libretro.so beetle_supafaust_libretro.so" ;;
+		megadrive|segacd) echo "genesis_plus_gx_libretro.so picodrive_libretro.so" ;;
+		nes) echo "fceumm_libretro.so nestopia_libretro.so mesen_libretro.so quicknes_libretro.so" ;;
+		n64) echo "mupen64plus_next_libretro.so mupen64plus_libretro.so parallel_n64_libretro.so" ;;
+		dreamcast) echo "flycast_libretro.so flycast2021_libretro.so" ;;
+		nds) echo "melondsds_libretro.so melonds_libretro.so desmume_libretro.so" ;;
+		fbneo) echo "fbneo_libretro.so mame2003_plus_libretro.so fbalpha2012_libretro.so" ;;
+		neogeo) echo "fbneo_libretro.so geolith_libretro.so fbalpha2012_libretro.so" ;;
+		pcengine) echo "beetle_pce_fast_libretro.so beetle_pce_libretro.so" ;;
+		mastersystem) echo "genesis_plus_gx_libretro.so smsplus_libretro.so gearsystem_libretro.so" ;;
+		gamegear) echo "genesis_plus_gx_libretro.so gearsystem_libretro.so smsplus_libretro.so" ;;
+		*) echo "" ;;
+	esac
+}
+
 write_ra_override() {
 	cat > "$RA_OVR" <<EOF
-# UltraOS 0.4.2 - Override de sessao (gerado automaticamente)
+# UltraOS 0.4.3 - Override de sessao (gerado automaticamente)
 video_driver = "gl"
 video_context_driver = "$RA_CTX_DRIVER"
 video_fullscreen = "true"
@@ -198,15 +253,18 @@ EOF
 
 cleanup() {
 	stop_wayland
-	rm -f "$ACTIVE_SHADER_FILE" "$USER_QUIT_FILE" 2>/dev/null || true
+	rm -f "$ACTIVE_SHADER_FILE" "$USER_QUIT_FILE" "$RA_RUN_LOG" 2>/dev/null || true
+	clear_tty
 }
 trap cleanup EXIT INT TERM
+
+clear_tty
 
 mkdir -p /data /data/home /data/config /data/share /data/retroarch/config \
 	/tmp/cache /tmp/playlists /tmp/overlays /tmp/database /tmp/shaders /tmp/assets /tmp/ultraos-cwd /run/ultraos \
 	/mnt/sd/bios /mnt/sd/saves /mnt/sd/states /mnt/sd/screenshots /mnt/sd/cores 2>/dev/null || true
 chmod 0700 /run/ultraos 2>/dev/null || true
-rm -f "$USER_QUIT_FILE" 2>/dev/null || true
+rm -f "$USER_QUIT_FILE" "$RA_RUN_LOG" 2>/dev/null || true
 
 SYS_ID="${1:-unknown}"
 CORE_SPEC="${2:-}"
@@ -215,7 +273,7 @@ RA_HARDCORE="${4:-0}"
 ANALOG_DPAD="${5:-0}"
 
 {
-	echo "=== UltraOS 0.4.2 Launch ==="
+	echo "=== UltraOS 0.4.3 Launch ==="
 	echo "DATE=$(date 2>/dev/null || echo '?')"
 	echo "SYS_ID=$SYS_ID"
 	echo "CORE_SPEC=$CORE_SPEC"
@@ -486,23 +544,15 @@ EOF
 	fi
 fi
 
-# Modo 3: RetroArch + core libretro
-RA_BIN="/stock/usr/bin/retroarch"
-[ -x "$RA_BIN" ] || fail "RetroArch ausente em /stock/usr/bin/retroarch" 12
-
-CORE_PATH=""
-if [ -f "/mnt/sd/cores/$CORE_SPEC" ]; then
-	CORE_PATH="/mnt/sd/cores/$CORE_SPEC"
-elif [ -f "/stock/usr/lib/libretro/$CORE_SPEC" ]; then
-	CORE_PATH="/stock/usr/lib/libretro/$CORE_SPEC"
-else
-	fail "Core ausente: $CORE_SPEC" 13
+# Modo 3: RetroArch (64-bit ou 32-bit por classe ELF) + fallback automatico de core
+if [ ! -x /stock/usr/bin/retroarch ] && [ ! -x /stock/usr/bin/retroarch32 ]; then
+	fail "RetroArch ausente em /stock/usr/bin/retroarch" 12
 fi
 
 RA_CFG="/data/retroarch/retroarch.cfg"
 if [ ! -f "$RA_CFG" ]; then
 	cat > "$RA_CFG" <<'EOF'
-# UltraOS 0.4.2 - Configuracao base do RetroArch (editavel pelo usuario)
+# UltraOS 0.4.3 - Configuracao base do RetroArch (editavel pelo usuario)
 config_save_on_exit = "true"
 menu_driver = "ozone"
 ozone_menu_color_theme = "1"
@@ -515,24 +565,75 @@ if [ "$RA_HARDCORE" = "1" ]; then
 fi
 
 RA_OVR="/tmp/ultraos-ra-override.cfg"
-write_ra_override
 
-echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
-t0="$(date +%s 2>/dev/null || echo 0)"
-"$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
-rc=$?
-t1="$(date +%s 2>/dev/null || echo 0)"
-elapsed="$(calc_elapsed "$t0" "$t1")"
+# Monta lista deduplicada: core escolhido primeiro, seguido pelos alternativos da plataforma
+CAND_LIST=""
+for c in "$CORE_SPEC" $(fallback_cores_for_sys "$SYS_ID"); do
+	[ -n "$c" ] || continue
+	case " $CAND_LIST " in
+		*" $c "*) continue ;;
+	esac
+	CAND_LIST="${CAND_LIST:+$CAND_LIST }$c"
+done
 
-if should_fallback_kms "$rc" "$elapsed"; then
-	echo "AVISO: sessao Wayland encerrou prematuramente; relancando RetroArch em KMS" >> "$LOG"
-	switch_to_kms_fallback
+TRIED_ANY=0
+OPENED_ANY=0
+LAST_RC=13
+
+for cand_spec in $CAND_LIST; do
+	cand_path=""
+	if [ -f "/mnt/sd/cores/$cand_spec" ]; then
+		cand_path="/mnt/sd/cores/$cand_spec"
+	elif [ -f "/stock/usr/lib/libretro/$cand_spec" ]; then
+		cand_path="/stock/usr/lib/libretro/$cand_spec"
+	else
+		continue
+	fi
+
+	if ! pick_retroarch_for_core "$cand_path"; then
+		continue
+	fi
+
+	TRIED_ANY=1
+	echo "CORE_TRY=$cand_spec CORE_BITS=$CORE_BITS RA_BIN=$RA_BIN" >> "$LOG"
 	write_ra_override
-	echo "EXEC_FALLBACK=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $CORE_PATH $ROM_PATH" >> "$LOG"
-	"$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$CORE_PATH" "$ROM_PATH" >> "$LOG" 2>&1
+
+	echo "EXEC=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $cand_path $ROM_PATH" >> "$LOG"
+	rm -f "$RA_RUN_LOG" 2>/dev/null || true
+	t0="$(date +%s 2>/dev/null || echo 0)"
+	LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$cand_path" "$ROM_PATH" > "$RA_RUN_LOG" 2>&1
 	rc=$?
+	t1="$(date +%s 2>/dev/null || echo 0)"
+	cat "$RA_RUN_LOG" >> "$LOG" 2>/dev/null || true
+	elapsed="$(calc_elapsed "$t0" "$t1")"
+	LAST_RC=$rc
+
+	if grep -q "Failed to open libretro core" "$RA_RUN_LOG" 2>/dev/null; then
+		echo "AVISO: core $cand_spec falhou ao abrir (dlopen); tentando proximo core..." >> "$LOG"
+		continue
+	fi
+
+	OPENED_ANY=1
+	if should_fallback_kms "$rc" "$elapsed"; then
+		echo "AVISO: sessao Wayland encerrou prematuramente; relancando RetroArch em KMS" >> "$LOG"
+		switch_to_kms_fallback
+		write_ra_override
+		echo "EXEC_FALLBACK=$RA_BIN -v -c $RA_CFG --appendconfig $RA_OVR -L $cand_path $ROM_PATH" >> "$LOG"
+		LD_LIBRARY_PATH="$RA_LD_PATH" "$RA_BIN" -v -c "$RA_CFG" --appendconfig "$RA_OVR" -L "$cand_path" "$ROM_PATH" >> "$LOG" 2>&1
+		LAST_RC=$?
+	fi
+	break
+done
+
+if [ "$OPENED_ANY" -eq 0 ]; then
+	if [ "$TRIED_ANY" -eq 0 ]; then
+		fail "Core ausente: $CORE_SPEC" 13
+	else
+		fail "Nenhum core compativel abriu para $SYS_ID ($CORE_SPEC)" 13
+	fi
 fi
 
+rc="$LAST_RC"
 sync
 echo "ULTRAOS_EXIT=$rc" >> "$LOG"
 exit "$rc"

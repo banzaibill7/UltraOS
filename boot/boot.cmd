@@ -89,7 +89,7 @@ if test "${loaded}" = "1"; then
 fi
 
 if test "${loaded}" = "1"; then
-	setenv bootargs "fbcon=rotate:${rotate} console=/dev/ttyFIQ0 quiet loglevel=1 consoleblank=0 vt.global_cursor_default=0 rdinit=/ultraos/init initcall_blacklist=raid6_select_algo rcupdate.rcu_expedited=1 ultraos.disk=mmcblk${devnum}"
+	setenv bootargs "fbcon=rotate:${rotate} console=/dev/ttyFIQ0 quiet loglevel=0 consoleblank=0 vt.global_cursor_default=0 rdinit=/ultraos/init initcall_blacklist=raid6_select_algo rcupdate.rcu_expedited=1 ultraos.disk=mmcblk${devnum}"
 	booti ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}
 fi
 

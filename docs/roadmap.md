@@ -67,12 +67,12 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 4 — Subsistemas de Hardware (HAL e Daemons) *(Áudio DAC, Deep Sleep, Emulação RO, Wi-Fi/OTA validados; Wayland + reboot limpo em `0.4.2`)*
+## Fase 4 — Subsistemas de Hardware (HAL e Daemons) *(Áudio DAC, Deep Sleep, Emulação RO, Wi-Fi/OTA validados; Wayland/console limpo em `0.4.3`)*
 
 **Objetivo:** entregar abstrações estáveis e eficientes para todo o hardware do GKD 350H Ultra.
 
 - **Entregáveis:**
-  - 🟡 Pilha gráfica Wayland sob demanda (`seatd` + `sway` `transform 270`, `MALI_WAYLAND_AFBC=0`, `MALI_DEFAULT_DISPLAY=wayland`, `xwayland disable`, fallback automático para KMS) para orientar corretamente menu e notificações do RetroArch em **`0.4.2`** *(UI XMB nativa segue em `/dev/fb0` otimizado; GLES/RGA em `0.5`)*.
+  - 🟡 Pilha gráfica Wayland sob demanda (`seatd` + `sway` `transform 270`, `MALI_WAYLAND_AFBC=0`, `MALI_DEFAULT_DISPLAY=wayland`, `xwayland disable`, fallback automático para KMS) e console/fbcon silencioso (`loglevel=0`, limpeza de `/dev/tty1` e `printk=0`) em **`0.4.3`** *(UI XMB nativa segue em `/dev/fb0` otimizado; GLES/RGA em `0.5`)*.
   - ✅ Subsistema de áudio ALSA direto (`src/libs/ultraos_audio.c`) para o DAC **ESS ES9018K2M** — descoberta de mixer, unmute, auto-release de 1,5 s e restauração automática de volume com *regmap bounce* no *wake* validados na `0.2`; *suspend* determinístico e volume/*wake restore* em jogos validados na **`0.3`**.
   - ✅ Energia/botões: controle de brilho sem flash no *wake*, leitura de bateria, *deep sleep* com *cooldown* de `KEY_POWER` (1,25 s), monitoramento térmico (`thermal_zone0`) e perfis de CPU (`policy0`/`policy4`) validados na `0.2`; Deep Sleep (`SIGSTOP`/`SIGCONT`) e `Vol+/Vol-` em jogos validados na **`0.3`**; encerramento limpo via PID 1 (`rcK` + `ifconfig wlan0 down` + `rmmod bcmdhd` + `rfkill`) na **`0.4.2`**.
   - ✅ Persistência segura em microSD FAT32 único (`/boot/ultraos-data` → `/data` e `/boot` → `/mnt/sd`, com remount RO limpo no `rcK`).
@@ -82,7 +82,7 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell `0.2`, Emulação `0.3`, Wi-Fi/OTA e navegação `0.4.1` validados; `0.4.2` pronto localmente)*
+## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell `0.2`, Emulação `0.3`, Wi-Fi/OTA e navegação `0.4.1`, GB/GBC `0.4.2` validados; `0.4.3` pronto localmente)*
 
 **Objetivo:** entregar a experiência completa do **UltraOS v1.0** em **1600×1440 (10:9)**, 100% navegável por botões físicos (sem touchscreen).
 
@@ -92,7 +92,8 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
   - ✅ **Emulação jogável híbrida RO sobre `/stock` (`0.3`):** symlinks RO (`/lib`, `/usr/lib`, `/usr/lib32`, `/usr/share`, `/etc/fonts`, `/etc/ssl`), launcher POSIX (`ultraos-launch`), **20 plataformas v1.0** (até Saturn, Dreamcast e N64 + PICO-8), troca de core por `[Y]`, subpastas `DIR`, filtro inteligente de CD, `input_driver = "sdl2"` + `linuxraw` joypad (`/dev/input/js0`), `video_rotation` automático, saves/states/BIOS/logs 100% no microSD — **validado em hardware real**.
   - ✅ **Menus de Wi-Fi, Teclado Virtual (OSK) e Atualização OTA (`0.4`):** varredura/conexão de redes, importação opcional `/wifi.txt`, OSK 3 páginas navegável por botões, indicador dinâmico Wi-Fi no cabeçalho, log persistente `/data/ultraos-wifi.log` e proteção contra sleep/poweroff durante gravação OTA — **validado em hardware real** *(BT em `0.5`)*.
   - ✅ **Navegação rápida da XMB (`0.4.1`):** contagem exata de cliques rápidos na XMB, loop com `poll()`, ondas PSP por linha e blit 270° em tiles `32×32` — **validado em hardware real**.
-  - 🟡 **Ajustes RetroArch e reinício limpo (`0.4.2`):** correção `libmali-g24p0` sob `sway` (`MALI_WAYLAND_AFBC=0` + `MALI_DEFAULT_DISPLAY=wayland` + `xwayland disable` + `output DSI-1 max_render_time off`), auto-fallback Wayland → KMS em saída prematura, sinalização `/run/ultraos/user-quit`, atalhos completos (`MENU`, `L3+Start`, `L3+R1`, `L3+R2`, `L3+L2`, `L3+X`, `L3+B`), shaders por plataforma (`lcd3x.glslp` nos portáteis / CRT leve nos consoles de mesa) e encerramento limpo (`rcK` + `rmmod bcmdhd` + shutdown via PID 1 `init`).
+  - ✅ **Wayland `libmali-g24p0` + fallback KMS + reinício limpo (`0.4.2`):** `MALI_WAYLAND_AFBC=0`, `MALI_DEFAULT_DISPLAY=wayland`, `xwayland disable`, fallback automático KMS, encerramento via PID 1 + `rmmod bcmdhd` — **GB/GBC validados em hardware real**.
+  - 🟡 **Cores 32-bit/fallback e transição sem tela de console (`0.4.3`):** detecção automática de classe ELF (`retroarch32` + `/stock/usr/lib32` para cores `armhf` como `gpsp`/`pcsx_rearmed`), fallback automático de core em falha `dlopen` (`Failed to open libretro core`) sem derrubar o Wayland, `loglevel=0` no `boot.cmd` e limpeza/silenciamento completo de `printk`/`/dev/tty1` em `rcS`, `rcK`, `ultraos-xmb` e `ultraos-launch`.
   - **Player de Música Hi-Fi** limpo com suporte a PCM Hi-Res/FLAC/WAV/ALAC/OGG/MP3/DSD, *gapless* e osciloscópio leve *(em `0.5`)*.
   - **RetroAchievements online** e **Ports** (PortMaster + camada `armhf` 32-bit) *(em `0.5`; modo Hardcore/Softcore já persistido desde a `0.3`)*.
   - *(Planejado após estabilização)* Migração gradual para userland/cores **Buildroot standalone (Método 2)**.

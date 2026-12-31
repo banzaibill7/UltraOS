@@ -1,8 +1,11 @@
 #!/bin/sh
-# UltraOS 0.4.2 - Inicializacao do userland (BusyBox rcS)
+# UltraOS 0.4.3 - Inicializacao do userland (BusyBox rcS)
 
 mkdir -p /proc /sys /dev/pts /tmp /run /run/ultraos /run/rocknix /var/log /data /mnt/sd
 mount -t proc proc /proc 2>/dev/null || true
+echo "0 0 0 0" > /proc/sys/kernel/printk 2>/dev/null || true
+exec >/dev/null 2>&1
+printf '\033[?25l\033[0;30;40m\033[2J\033[3J\033[H' > /dev/tty1 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o noatime,mode=1777 tmpfs /tmp 2>/dev/null || true
@@ -83,7 +86,7 @@ if [ -r /sys/block/mmcblk0/stat ]; then
 	emmc_wr="${7:-?}"
 fi
 {
-	echo "ULTRAOS_VERSION=0.4.2"
+	echo "ULTRAOS_VERSION=0.4.3"
 	echo "EMMC_SECTORS_WRITTEN=$emmc_wr"
 	if [ -d /stock/etc ]; then
 		echo "STOCK_RO=MOUNTED"
