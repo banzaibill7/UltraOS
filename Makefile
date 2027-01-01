@@ -14,7 +14,7 @@ help:
 	@echo "  make gen-font           Gera out/ultraos_font.h (atlas anti-aliased PT-BR)"
 	@echo "  make gen-ui-assets      Gera out/ultraos_ui_assets.{h,bin} (placas e ícones 3D)"
 	@echo "  make test-bringup-host  Compila ultraos-bringup (a0.1) e gera preview PPM"
-	@echo "  make test-xmb-host      Compila ultraos-xmb (0.5) e gera previews PPM"
+	@echo "  make test-xmb-host      Compila ultraos-xmb (0.5.1) e gera previews PPM"
 	@echo "  make build-bringup      Empacota out/sd-p1/ (aarch64 estático + initrd + squashfs)"
 	@echo "  make package-bringup    Gera out/ultraos-$(VERSION)-sd-p1.zip pronto para o microSD"
 	@echo "  make clean              Remove o diretório de saída out/"

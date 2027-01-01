@@ -1,19 +1,20 @@
 /*
- * UltraOS 0.5 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.5.1 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
  *   - Placas anodizadas escovadas 2x supersampled, cantoneiras aparafusadas, icones 3D
- *   - Player Hi-Fi nativo (pastas em /music/, WAV nativo + FLAC/MP3/OGG/DSD via /stock ffmpeg)
+ *   - Player Hi-Fi nativo (pastas em /music/, WAV nativo + FLAC/MP3/OGG/DSD via /stock ffmpeg/mpv)
  *   - Tela de login e perfil RetroAchievements (token oficial, zero senha em disco)
  *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores 32/64-bit + fallback)
  *   - Shaders LCD3x/fakelottes ativos por padrao (toggle L3+B) + modo manual Abrir RetroArch
  *   - Wi-Fi nativo (bcmdhd RO + wpa_supplicant + iw + udhcpc), Teclado Virtual (OSK) e OTA atomico
  *   - Audio nativo ALSA direto para DAC ESS ES9018K2M com SFX PS5 e headroom -6 dB
+ *   - Rolagem 7 em 7 com L2/R2 em todos os menus e listas
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.5"
+#define ULTRAOS_VER "0.5.1"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
@@ -161,26 +162,29 @@ typedef struct {
 } platform_t;
 
 static platform_t g_platforms[] = {
-    /* Portateis (por empresa -> lancamento) */
+    /* Nintendo (Portateis -> Mesa) */
     { "Game Boy",         "gb",           NULL,         NULL,          "GB",  "60 FPS · 160×144",   "gambatte_libretro.so",         "Gambatte",         "sameboy_libretro.so",       "SameBoy",       RGB(110, 247, 178), 0, 0, 1, 0, 0, "" },
     { "Game Boy Color",   "gbc",          NULL,         NULL,          "GBC", "60 FPS · 160×144",   "gambatte_libretro.so",         "Gambatte",         "sameboy_libretro.so",       "SameBoy",       RGB(163, 230, 53),  0, 0, 1, 0, 0, "" },
     { "Game Boy Advance", "gba",          NULL,         NULL,          "GBA", "60 FPS · 240×160",   "mgba_libretro.so",             "mGBA",             "gpsp_libretro.so",          "gpSP",          RGB(155, 107, 255), 0, 0, 1, 0, 0, "" },
     { "Nintendo DS",      "nds",          NULL,         NULL,          "NDS", "60 FPS · 1600×1440", "melondsds_libretro.so",        "melonDS DS",       "melonds_libretro.so",       "melonDS",       RGB(110, 247, 178), 0, 0, 0, 0, 0, "" },
-    { "Game Gear",        "gamegear",     "gg",         NULL,          "GG",  "60 FPS · 160×144",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "gearsystem_libretro.so",    "Gearsystem",    RGB(52, 211, 153),  0, 0, 1, 0, 0, "" },
-    { "PSP",              "psp",          NULL,         NULL,          "PSP", "60 FPS · 1600×1440", "standalone:ppsspp",            "PPSSPP",           NULL,                        NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
-    /* Mesa (por empresa -> lancamento) */
-    { "PC Engine",        "pcengine",     "pce",        "tg16",        "PCE", "60 FPS · 256×240",   "beetle_pce_fast_libretro.so",  "Beetle PCE Fast",  "beetle_pce_libretro.so",    "Beetle PCE",    RGB(110, 247, 178), 0, 1, 1, 0, 0, "" },
     { "NES",              "nes",          "fc",         NULL,          "NES", "60 FPS · 256×240",   "fceumm_libretro.so",           "FCEUmm",           "nestopia_libretro.so",      "Nestopia",      RGB(248, 113, 113), 0, 0, 1, 0, 0, "" },
     { "Super Nintendo",   "snes",         "sfc",        NULL,          "SFC", "60 FPS · 256×224",   "snes9x_libretro.so",           "Snes9x",           "bsnes_libretro.so",         "bsnes",         RGB(167, 139, 250), 0, 0, 1, 0, 0, "" },
     { "Nintendo 64",      "n64",          NULL,         NULL,          "N64", "60 FPS · 1600×1440", "mupen64plus_next_libretro.so", "Mupen64Plus-Next", "parallel_n64_libretro.so",  "ParaLLEl N64",  RGB(255, 159, 67),  0, 0, 0, 0, 0, "" },
+    /* Sega (Portateis -> Mesa) */
+    { "Game Gear",        "gamegear",     "gg",         NULL,          "GG",  "60 FPS · 160×144",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "gearsystem_libretro.so",    "Gearsystem",    RGB(52, 211, 153),  0, 0, 1, 0, 0, "" },
     { "Master System",    "mastersystem", "sms",        NULL,          "SMS", "60 FPS · 256×192",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "smsplus_libretro.so",       "SMS Plus",      RGB(56, 189, 248),  0, 0, 1, 0, 0, "" },
     { "Mega Drive",       "megadrive",    "genesis",    "md",          "MD",  "60 FPS · 320×224",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "picodrive_libretro.so",     "PicoDrive",     RGB(255, 159, 67),  0, 0, 1, 0, 0, "" },
     { "Sega CD",          "segacd",       "megacd",     NULL,          "SCD", "60 FPS · 320×224",   "genesis_plus_gx_libretro.so",  "Genesis Plus GX",  "picodrive_libretro.so",     "PicoDrive",     RGB(74, 222, 222),  0, 1, 1, 0, 0, "" },
     { "Sega 32X",         "sega32x",      "32x",        NULL,          "32X", "60 FPS · 320×224",   "picodrive_libretro.so",        "PicoDrive",        NULL,                        NULL,            RGB(244, 114, 182), 0, 0, 1, 0, 0, "" },
     { "Sega Saturn",      "saturn",       "segasaturn", NULL,          "SAT", "60 FPS · 1600×1440", "yabasanshiro_libretro.so",     "YabaSanshiro",     NULL,                        NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
     { "Dreamcast",        "dreamcast",    "dc",         NULL,          "DC",  "60 FPS · 1600×1440", "flycast_libretro.so",          "Flycast",          "flycast2021_libretro.so",   "Flycast 2021",  RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
-    { "Neo Geo",          "neogeo",       NULL,         NULL,          "NEO", "60 FPS · 320×224",   "fbneo_libretro.so",            "FBNeo",            "geolith_libretro.so",       "Geolith",       RGB(251, 146, 60),  0, 0, 1, 0, 0, "" },
+    /* Sony (Portateis -> Mesa) */
+    { "PSP",              "psp",          NULL,         NULL,          "PSP", "60 FPS · 1600×1440", "standalone:ppsspp",            "PPSSPP",           NULL,                        NULL,            RGB(74, 222, 222),  0, 1, 0, 0, 0, "" },
     { "PlayStation",      "psx",          "ps1",        "playstation", "PS1", "60 FPS · 1600×1440", "pcsx_rearmed_libretro.so",     "PCSX-ReARMed",     "swanstation_libretro.so",   "SwanStation",   RGB(155, 107, 255), 0, 1, 0, 0, 0, "" },
+    /* NEC */
+    { "PC Engine",        "pcengine",     "pce",        "tg16",        "PCE", "60 FPS · 256×240",   "beetle_pce_fast_libretro.so",  "Beetle PCE Fast",  "beetle_pce_libretro.so",    "Beetle PCE",    RGB(110, 247, 178), 0, 1, 1, 0, 0, "" },
+    /* SNK */
+    { "Neo Geo",          "neogeo",       NULL,         NULL,          "NEO", "60 FPS · 320×224",   "fbneo_libretro.so",            "FBNeo",            "geolith_libretro.so",       "Geolith",       RGB(251, 146, 60),  0, 0, 1, 0, 0, "" },
     /* Arcade & Fantasia */
     { "Arcade (FBNeo)",   "fbneo",        "arcade",     "mame",        "ARC", "60 FPS · ARCADE",    "fbneo_libretro.so",            "FBNeo",            "mame2003_plus_libretro.so", "MAME 2003+",    RGB(250, 204, 21),  0, 0, 1, 0, 0, "" },
     { "PICO-8",           "pico8",        "pico-8",     NULL,          "P8",  "60 FPS · 128×128",   "fake08_libretro.so",           "Fake-08",          "native:pico8",              "PICO-8 Nativo", RGB(244, 114, 182), 1, 0, 1, 0, 0, "" },
@@ -230,7 +234,7 @@ typedef struct {
     int stick_y;
     int stick_dir_x;
     int stick_dir_y;
-    double repeat_at[4]; /* UP, DN, LT, RT */
+    double repeat_at[6]; /* 0..3: UP/DN/LT/RT, 4: L2, 5: R2 */
 
     int view;
     int prev_view;
@@ -1332,6 +1336,34 @@ static int scan_rom_dir(const char *path, int is_pico8, int is_cd, file_item_t *
     return n;
 }
 
+static int is_audio_file(const char *nm) {
+    return has_ext_ci(nm, ".flac") || has_ext_ci(nm, ".wav")  ||
+           has_ext_ci(nm, ".mp3")  || has_ext_ci(nm, ".ogg")  ||
+           has_ext_ci(nm, ".oga")  || has_ext_ci(nm, ".opus") ||
+           has_ext_ci(nm, ".m4a")  || has_ext_ci(nm, ".aac")  ||
+           has_ext_ci(nm, ".alac") || has_ext_ci(nm, ".aiff") ||
+           has_ext_ci(nm, ".aif")  || has_ext_ci(nm, ".wma")  ||
+           has_ext_ci(nm, ".ape")  || has_ext_ci(nm, ".wv")   ||
+           has_ext_ci(nm, ".dsf")  || has_ext_ci(nm, ".dff")  ||
+           has_ext_ci(nm, ".mp2")  || has_ext_ci(nm, ".mka")  ||
+           has_ext_ci(nm, ".webm");
+}
+
+static const char *music_base_dir(void) {
+    static const char *const cands[] = {
+        "/mnt/sd/music",
+        "/mnt/sd/Music",
+        "/mnt/sd/MUSIC"
+    };
+    struct stat stbuf;
+    for (int i = 0; i < 3; i++) {
+        if (stat(cands[i], &stbuf) == 0 && S_ISDIR(stbuf.st_mode)) {
+            return cands[i];
+        }
+    }
+    return "/mnt/sd/music";
+}
+
 static int scan_folder(const char *path, file_item_t *out, int max_out, int mode) {
     /* mode: 2=ports, 3=music */
     DIR *d = opendir(path);
@@ -1340,24 +1372,20 @@ static int scan_folder(const char *path, file_item_t *out, int max_out, int mode
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && n < max_out) {
         const char *nm = ent->d_name;
-        if (nm[0] == '.') continue;
+        if (nm[0] == '.' || strcasecmp(nm, "System Volume Information") == 0) continue;
+        char full[768];
+        int written = snprintf(full, sizeof(full), "%s/%s", path, nm);
+        if (written < 0 || (size_t)written >= sizeof(full)) continue;
+        struct stat stbuf;
+        int is_d = (stat(full, &stbuf) == 0 && S_ISDIR(stbuf.st_mode)) ? 1 : 0;
         if (mode == 2) {
-            if (!has_ext_ci(nm, ".sh")) {
-                char sub[512];
-                snprintf(sub, sizeof(sub), "%s/%s", path, nm);
-                struct stat stbuf;
-                if (stat(sub, &stbuf) != 0 || !S_ISDIR(stbuf.st_mode)) continue;
-            }
+            if (!is_d && !has_ext_ci(nm, ".sh")) continue;
         } else if (mode == 3) {
-            if (!(has_ext_ci(nm, ".flac") || has_ext_ci(nm, ".wav") ||
-                  has_ext_ci(nm, ".mp3")  || has_ext_ci(nm, ".ogg") ||
-                  has_ext_ci(nm, ".m4a")  || has_ext_ci(nm, ".dsf"))) {
-                continue;
-            }
+            if (!is_d && !is_audio_file(nm)) continue;
         }
         copy_str(out[n].name, sizeof(out[n].name), nm);
         copy_str(out[n].display, sizeof(out[n].display), nm);
-        out[n].is_dir = 0;
+        out[n].is_dir = is_d;
         out[n].is_action = 0;
         n++;
     }
@@ -1378,15 +1406,23 @@ static void scan_all_media(app_t *st) {
         g_platforms[3].count = 31;
         g_platforms[4].count = 12;
         g_platforms[5].count = 9;
-        g_platforms[6].count = 42; /* PICO-8 */
+        g_platforms[6].count = 42;
         g_platforms[7].count = 65;
         g_platforms[8].count = 88;
         st->port_count = 1;
-        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (chega na fase 0.5)");
+        copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase futura)");
         st->port_files[0].is_action = 1;
-        st->music_count = 1;
-        copy_str(st->music_files[0].name, MAX_NAME, "Testar DAC ESS ES9018K2M");
-        st->music_files[0].is_action = 1;
+        st->music_subpath[0] = '\0';
+        st->music_count = 3;
+        copy_str(st->music_files[0].name, MAX_NAME, "Bring me the Horizon");
+        copy_str(st->music_files[0].display, MAX_NAME, "Bring me the Horizon");
+        st->music_files[0].is_dir = 1;
+        copy_str(st->music_files[1].name, MAX_NAME, "Synthwave Collective");
+        copy_str(st->music_files[1].display, MAX_NAME, "Synthwave Collective");
+        st->music_files[1].is_dir = 1;
+        copy_str(st->music_files[2].name, MAX_NAME, "01 - Can You Feel My Heart.flac");
+        copy_str(st->music_files[2].display, MAX_NAME, "01 - Can You Feel My Heart.flac");
+        st->music_files[2].is_dir = 0;
         return;
     }
 
@@ -1420,13 +1456,13 @@ static void scan_all_media(app_t *st) {
     }
 
     st->port_count = 1;
-    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase 0.5)");
+    copy_str(st->port_files[0].name, MAX_NAME, "PortMaster (fase futura)");
     st->port_files[0].is_action = 1;
     int pc = scan_folder("/mnt/sd/ports", st->port_files + 1, MAX_FILES - 1, 2);
     st->port_count += pc;
 
     st->music_subpath[0] = '\0';
-    st->music_count = scan_folder("/mnt/sd/music", st->music_files, MAX_FILES, 3);
+    st->music_count = scan_folder(music_base_dir(), st->music_files, MAX_FILES, 3);
 }
 
 static void open_platform_roms(app_t *st, int p_idx, int reset_sub) {
@@ -1501,11 +1537,18 @@ static void music_clean_title(const char *name, char *out, size_t sz) {
 static int scan_music_dir(app_t *st, int reset_sub) {
     if (st->offline_mock) return st->music_count;
     if (reset_sub) st->music_subpath[0] = '\0';
-    char path[512];
+    const char *base = music_base_dir();
+    char path[384];
     if (st->music_subpath[0]) {
-        snprintf(path, sizeof(path), "/mnt/sd/music/%s", st->music_subpath);
+        int w = snprintf(path, sizeof(path), "%s/%s", base, st->music_subpath);
+        if (w <= 0 || (size_t)w >= sizeof(path)) {
+            st->music_count = 0;
+            st->sel[CAT_MUSICA] = 0;
+            st->scroll[CAT_MUSICA] = 0;
+            return 0;
+        }
     } else {
-        copy_str(path, sizeof(path), "/mnt/sd/music");
+        copy_str(path, sizeof(path), base);
     }
     st->music_count = scan_folder(path, st->music_files, MAX_FILES, 3);
     st->sel[CAT_MUSICA] = 0;
@@ -1930,11 +1973,13 @@ static void mp_start_from_current_list(app_t *st, int clicked_file_idx) {
     if (st->offline_mock) return;
     mp_stop();
 
+    const char *base = music_base_dir();
     char dir_path[384];
     if (st->music_subpath[0]) {
-        snprintf(dir_path, sizeof(dir_path), "/mnt/sd/music/%s", st->music_subpath);
+        int dw = snprintf(dir_path, sizeof(dir_path), "%s/%s", base, st->music_subpath);
+        if (dw <= 0 || (size_t)dw >= sizeof(dir_path)) return;
     } else {
-        copy_str(dir_path, sizeof(dir_path), "/mnt/sd/music");
+        copy_str(dir_path, sizeof(dir_path), base);
     }
 
     pthread_mutex_lock(&g_mp_mtx);
@@ -4240,6 +4285,41 @@ static void clamp_list(int *sel, int *scr, int count, int visible) {
     if (*scr < 0) *scr = 0;
 }
 
+static int page_step_list(int *sel, int *scr, int count, int visible, int pages) {
+    if (count <= 1 || pages == 0) return 0;
+    const int step = 7;
+    int dir = (pages > 0) ? 1 : -1;
+    int n = (pages > 0) ? pages : -pages;
+    int max_scr = (count > visible) ? (count - visible) : 0;
+    for (int k = 0; k < n; k++) {
+        if (dir > 0) {
+            if (*sel >= count - 1) {
+                *sel = 0;
+                *scr = 0;
+            } else {
+                *sel += step;
+                if (*sel >= count) *sel = count - 1;
+                *scr += step;
+                if (*scr > max_scr) *scr = max_scr;
+            }
+        } else {
+            if (*sel <= 0) {
+                *sel = count - 1;
+                *scr = max_scr;
+            } else {
+                *sel -= step;
+                if (*sel < 0) *sel = 0;
+                *scr -= step;
+                if (*scr < 0) *scr = 0;
+            }
+        }
+        if (*sel < *scr) *scr = *sel;
+        if (*sel >= *scr + visible) *scr = *sel - visible + 1;
+        if (*scr < 0) *scr = 0;
+    }
+    return 1;
+}
+
 static int current_list_count(const app_t *st) {
     if (st->cat == CAT_JOGOS) return PLATFORM_COUNT;
     if (st->cat == CAT_PORTS) return st->port_count;
@@ -4285,6 +4365,9 @@ static void switch_category(app_t *st, int delta) {
         st->prev_cat = st->cat;
         st->cat = next;
         st->cat_trans = 0.0f;
+    }
+    if (st->cat == CAT_MUSICA && !st->offline_mock && st->music_count == 0) {
+        scan_music_dir(st, 0);
     }
     st->view = VIEW_XMB;
     st->wave_boost = 1.0f;
@@ -4356,6 +4439,29 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         }
     }
 
+    /* Rolagem de pagina 7 em 7 (L2 sobe, R2 desce) com cliques rapidos + auto-repeat */
+    const int pg_btn[2] = { B_L2, B_R2 };
+    int page_steps[2] = {0, 0};
+    for (int p = 0; p < 2; p++) {
+        int pc = st->press_count[pg_btn[p]];
+        int held = st->buttons[pg_btn[p]];
+        if (pc > 0) {
+            page_steps[p] = pc;
+            st->repeat_at[4 + p] = held ? (now + 0.24) : 0.0;
+        } else if (held) {
+            if (st->repeat_at[4 + p] == 0.0) {
+                page_steps[p] = 1;
+                st->repeat_at[4 + p] = now + 0.24;
+            } else if (now >= st->repeat_at[4 + p]) {
+                page_steps[p] = 1;
+                st->repeat_at[4 + p] = now + 0.11;
+            }
+        } else {
+            st->repeat_at[4 + p] = 0.0;
+        }
+    }
+    int page_delta = page_steps[1] - page_steps[0];
+
     int a_edge = btn_edge(st, B_A);
     int b_edge = btn_edge(st, B_B);
     int x_edge = btn_edge(st, B_X);
@@ -4369,6 +4475,11 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         if (b_edge) {
             st->view = st->prev_view;
             ultraos_audio_play(SFX_BACK);
+        } else if (page_delta) {
+            int qscr = 0;
+            if (page_step_list(&st->quick_sel, &qscr, 7, 7, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
         } else if (steps[0] || steps[1]) {
             int delta = steps[1] - steps[0];
             if (delta != 0) {
@@ -4529,6 +4640,10 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         if (b_edge) {
             st->view = VIEW_XMB;
             ultraos_audio_play(SFX_BACK);
+        } else if (page_delta) {
+            if (page_step_list(&st->wifi_sel, &st->wifi_scroll, total, 9, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
         } else if (steps[0] || steps[1]) {
             int delta = steps[1] - steps[0];
             if (delta != 0) {
@@ -4577,6 +4692,11 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         if (b_edge) {
             st->view = VIEW_XMB;
             ultraos_audio_play(SFX_BACK);
+        } else if (page_delta) {
+            int oscr = 0;
+            if (page_step_list(&st->ota_sel, &oscr, 6, 6, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
         } else if (steps[0] || steps[1]) {
             int delta = steps[1] - steps[0];
             if (delta != 0) {
@@ -4622,6 +4742,10 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             mp_seek_delta(-10);
         } else if (r_edge) {
             mp_seek_delta(+10);
+        } else if (page_steps[0]) {
+            mp_seek_delta(-30 * page_steps[0]);
+        } else if (page_steps[1]) {
+            mp_seek_delta(+30 * page_steps[1]);
         } else if (x_edge) {
             mp_stop();
             st->view = VIEW_XMB;
@@ -4646,6 +4770,10 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 st->view = VIEW_XMB;
             }
             ultraos_audio_play(SFX_BACK);
+        } else if (page_delta && st->rom_count > 0) {
+            if (page_step_list(&st->rom_sel, &st->rom_scroll, st->rom_count, 7, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
         } else if ((steps[0] || steps[1]) && st->rom_count > 0) {
             int delta = steps[1] - steps[0];
             if (delta != 0) {
@@ -4704,7 +4832,11 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
     }
 
     /* VIEW_XMB */
-    if (steps[0] || steps[1]) {
+    if (page_delta) {
+        if (page_step_list(&st->sel[st->cat], &st->scroll[st->cat], current_list_count(st), 7, page_delta)) {
+            ultraos_audio_play(SFX_ITEM_MOVE);
+        }
+    } else if (steps[0] || steps[1]) {
         int delta = steps[1] - steps[0];
         if (delta != 0) {
             st->sel[st->cat] += delta;
@@ -5270,6 +5402,7 @@ int main(int argc, char **argv) {
                       strcmp(argv[1], "--test-render-ota") == 0 ||
                       strcmp(argv[1], "--test-render-osk") == 0 ||
                       strcmp(argv[1], "--test-render-music") == 0 ||
+                      strcmp(argv[1], "--test-render-music-list") == 0 ||
                       strcmp(argv[1], "--test-render-ra") == 0 ||
                       strcmp(argv[1], "--test-render-ra-logged") == 0)) {
         st.offline_mock = 1;
@@ -5289,6 +5422,10 @@ int main(int argc, char **argv) {
             st.cat = CAT_SISTEMA;
             st.sel[CAT_SISTEMA] = 8; /* Abrir RetroArch */
             st.scroll[CAT_SISTEMA] = 3;
+        } else if (strcmp(argv[1], "--test-render-music-list") == 0) {
+            st.cat = CAT_MUSICA;
+            st.view = VIEW_XMB;
+            st.sel[CAT_MUSICA] = 0;
         } else if (strcmp(argv[1], "--test-render-music") == 0) {
             st.cat = CAT_MUSICA;
             st.view = VIEW_MUSIC_PLAYER;
@@ -5331,9 +5468,9 @@ int main(int argc, char **argv) {
             st.cat = CAT_SISTEMA;
             st.view = VIEW_OTA;
             copy_str(st.ota_state, sizeof(st.ota_state), "AVAILABLE");
-            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.5");
-            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.5-sd-p1.zip");
-            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.5");
+            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.5.1");
+            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.5.1-sd-p1.zip");
+            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.5.1");
             st.ota_size = 2245120L;
             st.ota_progress = 64;
             st.ota_has_backup = 1;

@@ -1,10 +1,10 @@
 #!/bin/sh
-# UltraOS 0.5 - Helper de decodificacao e metadados para Player Hi-Fi (48 kHz estereo s16le)
+# UltraOS 0.5.1 - Helper de decodificacao e metadados para Player Hi-Fi (48 kHz estereo s16le)
 # Uso:
 #   ultraos-music probe <arquivo>
 #   ultraos-music decode <arquivo> <inicio_segundos>
 #
-# Reaproveita ffmpeg/ffprobe de /stock (somente leitura) para FLAC, ALAC, MP3, OGG, M4A, OPUS, DSD, etc.
+# Reaproveita ffmpeg/ffprobe/mpv de /stock (somente leitura) para FLAC, ALAC, MP3, OGG, M4A, OPUS, DSD, etc.
 
 set -eu
 
@@ -75,6 +75,16 @@ case "$cmd" in
 					-ac 2 -ar 48000 -f s16le pipe:1
 			fi
 		fi
+		mpv_bin="$(find_bin mpv || true)"
+		if [ -n "$mpv_bin" ]; then
+			exec env LD_LIBRARY_PATH="$LD_PATH" "$mpv_bin" \
+				--no-config --really-quiet --no-video \
+				--audio-channels=stereo --audio-samplerate=48000 --audio-format=s16 \
+				--start="${start_sec:-0}" \
+				--ao=pcm --ao-pcm-waveheader=no --ao-pcm-file=/dev/fd/3 \
+				"$path" 3>&1 1>/dev/null 2>/dev/null
+		fi
+		echo "ultraos-music: nenhum decodificador (ffmpeg/mpv) encontrado em /stock para $path" >> /run/ultraos-music.log 2>/dev/null || true
 		exit 127
 		;;
 	*)

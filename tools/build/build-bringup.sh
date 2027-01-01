@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.5 - Empacotador do Modo 1 (100% microSD)
+# UltraOS 0.5.1 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr

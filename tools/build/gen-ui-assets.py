@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Gera assets anodizados 2x supersampled (RGBA little-endian 0xAARRGGBB)
-para o shell UltraOS 0.5 usando apenas Python stdlib + Pillow.
+para o shell UltraOS 0.5.1 usando apenas Python stdlib + Pillow.
 
 Uso:
   python3 tools/build/gen-ui-assets.py out/ultraos_ui_assets.h out/ultraos_ui_assets.bin
@@ -17,10 +17,9 @@ SANS_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 SANS_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 PLATFORM_IDS = [
-    "gb", "gbc", "gba", "nds", "gamegear", "psp",
-    "pcengine", "nes", "snes", "n64",
-    "mastersystem", "megadrive", "segacd", "sega32x", "saturn", "dreamcast",
-    "neogeo", "psx", "fbneo", "pico8",
+    "gb", "gbc", "gba", "nds", "nes", "snes", "n64",
+    "gamegear", "mastersystem", "megadrive", "segacd", "sega32x", "saturn", "dreamcast",
+    "psp", "psx", "pcengine", "neogeo", "fbneo", "pico8",
 ]
 
 
