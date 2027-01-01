@@ -1,10 +1,10 @@
 /*
- * UltraOS 0.5.1 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.5.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
  *   - Placas anodizadas escovadas 2x supersampled, cantoneiras aparafusadas, icones 3D
- *   - Player Hi-Fi nativo (pastas em /music/, WAV nativo + FLAC/MP3/OGG/DSD via /stock ffmpeg/mpv)
+ *   - Player Hi-Fi nativo (pastas em /music/, FLAC/MP3/WAV/OGG pure-C + fallback helper)
  *   - Tela de login e perfil RetroAchievements (token oficial, zero senha em disco)
  *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores 32/64-bit + fallback)
  *   - Shaders LCD3x/fakelottes ativos por padrao (toggle L3+B) + modo manual Abrir RetroArch
@@ -14,10 +14,11 @@
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.5.1"
+#define ULTRAOS_VER "0.5.2"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
+#include "ultraos_music_dec.h"
 #include "ultraos_ui_assets.h"
 
 #include <arpa/inet.h>
@@ -337,6 +338,7 @@ typedef struct {
     int mp_track_idx;
     int mp_track_count;
     int mp_btn_sel; /* 0=prev, 1=play/pause, 2=next */
+    char mp_err[96];
 
     /* RetroAchievements */
     int ra_logged;
@@ -742,6 +744,46 @@ static void draw_circle_aa(uint32_t *dst, int cx, int cy, float rad, uint32_t co
             } else if (d < rad + 0.5f) {
                 int a = (int)((rad + 0.5f - d) * (float)alpha);
                 dst[(size_t)py * LW + px] = blend_px(dst[(size_t)py * LW + px], r, g, b, a);
+            }
+        }
+    }
+}
+
+static void fill_triangle_aa(uint32_t *dst, float x0, float y0, float x1, float y1,
+                             float x2, float y2, uint32_t col, int alpha) {
+    if (alpha <= 0) return;
+    if (alpha > 255) alpha = 255;
+    float minxf = x0; if (x1 < minxf) minxf = x1; if (x2 < minxf) minxf = x2;
+    float maxxf = x0; if (x1 > maxxf) maxxf = x1; if (x2 > maxxf) maxxf = x2;
+    float minyf = y0; if (y1 < minyf) minyf = y1; if (y2 < minyf) minyf = y2;
+    float maxyf = y0; if (y1 > maxyf) maxyf = y1; if (y2 > maxyf) maxyf = y2;
+    int ix0 = (int)floorf(minxf) - 1; if (ix0 < 0) ix0 = 0;
+    int ix1 = (int)ceilf(maxxf) + 1;  if (ix1 >= LW) ix1 = LW - 1;
+    int iy0 = (int)floorf(minyf) - 1; if (iy0 < 0) iy0 = 0;
+    int iy1 = (int)ceilf(maxyf) + 1;  if (iy1 >= LH) iy1 = LH - 1;
+    float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (fabsf(area) < 1e-4f) return;
+    float sign = (area > 0.0f) ? 1.0f : -1.0f;
+    uint8_t r = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t g = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t b = (uint8_t)(col & 0xFFu);
+    for (int py = iy0; py <= iy1; py++) {
+        uint32_t *row = dst + (size_t)py * LW;
+        for (int px = ix0; px <= ix1; px++) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                float fy = (float)py + ((float)sy + 0.5f) * 0.25f;
+                for (int sx = 0; sx < 4; sx++) {
+                    float fx = (float)px + ((float)sx + 0.5f) * 0.25f;
+                    float e0 = ((x1 - x0) * (fy - y0) - (y1 - y0) * (fx - x0)) * sign;
+                    float e1 = ((x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1)) * sign;
+                    float e2 = ((x0 - x2) * (fy - y2) - (y0 - y2) * (fx - x2)) * sign;
+                    if (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f) hits++;
+                }
+            }
+            if (hits > 0) {
+                int a = (alpha * hits) / 16;
+                row[px] = blend_px(row[px], r, g, b, a);
             }
         }
     }
@@ -1485,7 +1527,7 @@ static void open_platform_roms(app_t *st, int p_idx, int reset_sub) {
     st->view = VIEW_ROMS;
 }
 
-/* ---------------- Player de Musica Hi-Fi (WAV nativo + /usr/bin/ultraos-music) ---------------- */
+/* ---------------- Player de Musica Hi-Fi (FLAC/MP3/WAV/OGG nativo + fallback helper) ---------------- */
 
 typedef struct {
     char paths[MAX_FILES][512];
@@ -1506,6 +1548,7 @@ typedef struct {
     int track_change_req;
     int track_change_idx;
     pid_t dec_pid;
+    char err_msg[96];
 } music_engine_t;
 
 static pthread_mutex_t g_mp_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -1556,65 +1599,19 @@ static int scan_music_dir(app_t *st, int reset_sub) {
     return st->music_count;
 }
 
-static int mp_parse_wav_header(int fd, int *out_rate, int *out_ch, int *out_bits,
-                               uint32_t *out_data_off, uint32_t *out_data_sz) {
-    uint8_t hdr[12];
-    if (pread(fd, hdr, 12, 0) != 12) return -1;
-    if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) return -1;
-
-    uint32_t off = 12;
-    int got_fmt = 0;
-    int audio_fmt = 0, ch = 0, rate = 0, bits = 0;
-    while (off < 1048576u) {
-        uint8_t chdr[8];
-        if (pread(fd, chdr, 8, (off_t)off) != 8) break;
-        uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) |
-                       ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
-        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
-            uint8_t fmtb[16];
-            if (pread(fd, fmtb, 16, (off_t)(off + 8)) != 16) return -1;
-            audio_fmt = (int)((uint16_t)fmtb[0] | ((uint16_t)fmtb[1] << 8));
-            ch = (int)((uint16_t)fmtb[2] | ((uint16_t)fmtb[3] << 8));
-            rate = (int)((uint32_t)fmtb[4] | ((uint32_t)fmtb[5] << 8) |
-                         ((uint32_t)fmtb[6] << 16) | ((uint32_t)fmtb[7] << 24));
-            bits = (int)((uint16_t)fmtb[14] | ((uint16_t)fmtb[15] << 8));
-            if ((audio_fmt == 1 || audio_fmt == 3) && (ch == 1 || ch == 2) &&
-                rate > 0 && (bits == 16 || bits == 24 || bits == 32)) {
-                got_fmt = 1;
-            }
-        } else if (memcmp(chdr, "data", 4) == 0 && got_fmt) {
-            *out_rate = rate;
-            *out_ch = ch;
-            *out_bits = bits;
-            *out_data_off = off + 8;
-            *out_data_sz = csz;
-            return 0;
-        }
-        off += 8 + csz + (csz & 1u);
-    }
-    return -1;
-}
-
 static void mp_probe_file(const char *path, char *codec, size_t csz, int *rate, int *bits, int *dur) {
     music_ext_upper(path, codec, csz);
     *rate = 48000;
     *bits = 16;
     *dur = 0;
 
-    int fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        int wr = 0, wc = 0, wb = 0;
-        uint32_t doff = 0, dsz = 0;
-        if (mp_parse_wav_header(fd, &wr, &wc, &wb, &doff, &dsz) == 0) {
-            copy_str(codec, csz, "WAV");
-            *rate = wr;
-            *bits = wb;
-            uint32_t bpf = (uint32_t)wc * (uint32_t)(wb / 8);
-            if (bpf > 0 && wr > 0) *dur = (int)(dsz / (bpf * (uint32_t)wr));
-            close(fd);
-            return;
-        }
-        close(fd);
+    ultraos_music_info_t info;
+    if (ultraos_dec_probe(path, &info) == 0) {
+        copy_str(codec, csz, info.codec);
+        if (info.sample_rate > 0) *rate = info.sample_rate;
+        if (info.bits > 0) *bits = info.bits;
+        if (info.dur_sec >= 0) *dur = info.dur_sec;
+        return;
     }
 
     int pfd[2];
@@ -1675,125 +1672,95 @@ static void mp_kill_decoder_locked(void) {
     }
 }
 
-static int mp_decode_wav(const char *path, int start_sec, int *out_ended) {
-    *out_ended = 0;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    int rate = 0, ch = 0, bits = 0;
-    uint32_t data_off = 0, data_sz = 0;
-    if (mp_parse_wav_header(fd, &rate, &ch, &bits, &data_off, &data_sz) != 0) {
-        close(fd);
-        return -1;
+static void mp_ensure_thread_joined(void) {
+    if (g_mp_thread_started) {
+        pthread_join(g_mp_thread, NULL);
+        g_mp_thread_started = 0;
     }
-    int bps = bits / 8;
-    uint32_t bpf = (uint32_t)(ch * bps);
-    uint64_t total_in_frames = (bpf > 0) ? ((uint64_t)data_sz / (uint64_t)bpf) : 0u;
-    uint64_t cur_in_frame = (start_sec > 0) ? ((uint64_t)start_sec * (uint64_t)rate) : 0u;
-    if (cur_in_frame >= total_in_frames) {
-        close(fd);
-        *out_ended = 1;
-        return 0;
-    }
-    lseek(fd, (off_t)(data_off + cur_in_frame * bpf), SEEK_SET);
+}
 
-    uint8_t raw[4096];
-    int16_t stereo_in[2048 * 2];
+static int mp_decode_native(const char *path, int start_sec, int *out_ended) {
+    *out_ended = 0;
+    ultraos_music_info_t info;
+    ultraos_music_dec_t *dec = ultraos_dec_open(path, &info);
+    if (!dec) return -1;
+
+    pthread_mutex_lock(&g_mp_mtx);
+    copy_str(g_mp.codec, sizeof(g_mp.codec), info.codec);
+    if (info.sample_rate > 0) g_mp.rate = info.sample_rate;
+    if (info.bits > 0) g_mp.bits = info.bits;
+    if (info.dur_sec >= 0) g_mp.dur_sec = info.dur_sec;
+    g_mp.err_msg[0] = '\0';
+    pthread_mutex_unlock(&g_mp_mtx);
+
+    int base_sec = (start_sec > 0) ? start_sec : 0;
+    if (info.dur_sec > 0 && base_sec > info.dur_sec - 1) base_sec = info.dur_sec - 1;
+    if (base_sec > 0) {
+        (void)ultraos_dec_seek_sec(dec, base_sec);
+    }
+
     int16_t out48[512 * 2];
-    double frac_pos = 0.0;
-    double step = (double)rate / 48000.0;
     uint64_t out_sent = 0;
 
-    while (cur_in_frame < total_in_frames) {
+    for (;;) {
         pthread_mutex_lock(&g_mp_mtx);
-        int stop = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
+        int stop = (g_mp.stop_req || g_mp.track_change_req);
+        int seek_req = g_mp.seek_req;
+        int seek_tgt = g_mp.seek_target;
         int paused = g_mp.paused;
-        g_mp.elapsed_sec = start_sec + (int)(out_sent / 48000u);
-        pthread_mutex_unlock(&g_mp_mtx);
-        if (stop) break;
-        if (paused) { usleep(25000); continue; }
-
-        size_t max_in = sizeof(raw) / (size_t)bpf;
-        if (max_in > 512u) max_in = 512u;
-        uint64_t rem = total_in_frames - cur_in_frame;
-        if ((uint64_t)max_in > rem) max_in = (size_t)rem;
-        ssize_t n = read(fd, raw, max_in * (size_t)bpf);
-        if (n <= 0) { *out_ended = 1; break; }
-        size_t got = (size_t)n / (size_t)bpf;
-        if (got == 0) { *out_ended = 1; break; }
-
-        for (size_t i = 0; i < got; i++) {
-            const uint8_t *p = raw + i * bpf;
-            int16_t l = 0, r = 0;
-            for (int c = 0; c < ch; c++) {
-                const uint8_t *s = p + c * bps;
-                int16_t v = 0;
-                if (bits == 16) {
-                    v = (int16_t)((uint16_t)s[0] | ((uint16_t)s[1] << 8));
-                } else if (bits == 24) {
-                    int32_t w = ((int32_t)(int8_t)s[2] << 16) | ((int32_t)s[1] << 8) | (int32_t)s[0];
-                    v = (int16_t)(w >> 8);
-                } else {
-                    int32_t w = (int32_t)((uint32_t)s[0] | ((uint32_t)s[1] << 8) |
-                                          ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24));
-                    v = (int16_t)(w >> 16);
-                }
-                if (c == 0) l = v;
-                else r = v;
-            }
-            if (ch == 1) r = l;
-            stereo_in[i * 2u + 0] = l;
-            stereo_in[i * 2u + 1] = r;
-        }
-        cur_in_frame += got;
-
-        /* Resample linear leve para 48 kHz estereo */
-        if (rate == 48000) {
-            size_t off = 0;
-            while (off < got) {
-                pthread_mutex_lock(&g_mp_mtx);
-                int sreq = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
-                int pr = g_mp.paused;
-                pthread_mutex_unlock(&g_mp_mtx);
-                if (sreq) break;
-                if (pr) { usleep(20000); continue; }
-                size_t w = ultraos_audio_music_write(stereo_in + off * 2u, got - off);
-                if (w == 0) { usleep(10000); continue; }
-                off += w;
-                out_sent += w;
-            }
+        if (!seek_req) {
+            g_mp.elapsed_sec = base_sec + (int)(out_sent / 48000u);
         } else {
-            size_t o = 0;
-            while (frac_pos < (double)got) {
-                size_t i0 = (size_t)frac_pos;
-                size_t i1 = (i0 + 1 < got) ? (i0 + 1) : i0;
-                double t = frac_pos - (double)i0;
-                out48[o * 2u + 0] = (int16_t)((1.0 - t) * stereo_in[i0 * 2u + 0] + t * stereo_in[i1 * 2u + 0]);
-                out48[o * 2u + 1] = (int16_t)((1.0 - t) * stereo_in[i0 * 2u + 1] + t * stereo_in[i1 * 2u + 1]);
-                o++;
-                frac_pos += step;
-                if (o >= 512u || frac_pos >= (double)got) {
-                    size_t off = 0;
-                    while (off < o) {
-                        pthread_mutex_lock(&g_mp_mtx);
-                        int sreq = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
-                        int pr = g_mp.paused;
-                        pthread_mutex_unlock(&g_mp_mtx);
-                        if (sreq) break;
-                        if (pr) { usleep(20000); continue; }
-                        size_t w = ultraos_audio_music_write(out48 + off * 2u, o - off);
-                        if (w == 0) { usleep(10000); continue; }
-                        off += w;
-                        out_sent += w;
-                    }
-                    o = 0;
-                }
+            g_mp.seek_req = 0;
+        }
+        pthread_mutex_unlock(&g_mp_mtx);
+
+        if (stop) break;
+        if (seek_req) {
+            if (seek_tgt < 0) seek_tgt = 0;
+            if (info.dur_sec > 0 && seek_tgt > info.dur_sec - 1) seek_tgt = info.dur_sec - 1;
+            ultraos_audio_music_flush();
+            (void)ultraos_dec_seek_sec(dec, seek_tgt);
+            base_sec = seek_tgt;
+            out_sent = 0;
+            pthread_mutex_lock(&g_mp_mtx);
+            g_mp.elapsed_sec = base_sec;
+            pthread_mutex_unlock(&g_mp_mtx);
+            continue;
+        }
+        if (paused) {
+            usleep(25000);
+            continue;
+        }
+
+        size_t got = ultraos_dec_read_48k(dec, out48, 512);
+        if (got == 0) {
+            *out_ended = 1;
+            break;
+        }
+
+        size_t off = 0;
+        while (off < got) {
+            pthread_mutex_lock(&g_mp_mtx);
+            int sreq = (g_mp.stop_req || g_mp.track_change_req || g_mp.seek_req);
+            int pr = g_mp.paused;
+            pthread_mutex_unlock(&g_mp_mtx);
+            if (sreq) break;
+            if (pr) {
+                usleep(20000);
+                continue;
             }
-            frac_pos -= (double)got;
-            if (frac_pos < 0.0) frac_pos = 0.0;
+            size_t w = ultraos_audio_music_write(out48 + off * 2u, got - off);
+            if (w == 0) {
+                usleep(10000);
+                continue;
+            }
+            off += w;
+            out_sent += w;
         }
     }
-    if (cur_in_frame >= total_in_frames) *out_ended = 1;
-    close(fd);
+
+    ultraos_dec_close(dec);
     return 0;
 }
 
@@ -1830,6 +1797,7 @@ static int mp_decode_helper(const char *path, int start_sec, int *out_ended) {
     int16_t buf[512 * 2];
     uint64_t out_sent = 0;
     int aborted = 0;
+    int eof_seen = 0;
     for (;;) {
         pthread_mutex_lock(&g_mp_mtx);
         int stop = (g_mp.stop_req || g_mp.seek_req || g_mp.track_change_req);
@@ -1840,7 +1808,7 @@ static int mp_decode_helper(const char *path, int start_sec, int *out_ended) {
         if (paused) { usleep(25000); continue; }
 
         ssize_t n = read(pfd[0], buf, sizeof(buf));
-        if (n == 0) { *out_ended = 1; break; }
+        if (n == 0) { eof_seen = 1; break; }
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -1862,14 +1830,25 @@ static int mp_decode_helper(const char *path, int start_sec, int *out_ended) {
         if (aborted) break;
     }
     close(pfd[0]);
+    int ws = 0;
+    int have_ws = 0;
     pthread_mutex_lock(&g_mp_mtx);
-    if (aborted) mp_kill_decoder_locked();
-    else if (g_mp.dec_pid > 0) {
-        waitpid(g_mp.dec_pid, NULL, 0);
+    if (aborted) {
+        if (g_mp.dec_pid > 0) {
+            kill(g_mp.dec_pid, SIGTERM);
+            if (waitpid(g_mp.dec_pid, &ws, 0) > 0) have_ws = 1;
+            g_mp.dec_pid = 0;
+        }
+    } else if (g_mp.dec_pid > 0) {
+        if (waitpid(g_mp.dec_pid, &ws, 0) > 0) have_ws = 1;
         g_mp.dec_pid = 0;
     }
     pthread_mutex_unlock(&g_mp_mtx);
-    return (out_sent > 0 || *out_ended) ? 0 : -1;
+
+    if (!aborted && eof_seen && out_sent > 0 && have_ws && WIFEXITED(ws) && WEXITSTATUS(ws) == 0) {
+        *out_ended = 1;
+    }
+    return (aborted || out_sent > 0) ? 0 : -1;
 }
 
 static void *music_player_thread_fn(void *arg) {
@@ -1891,6 +1870,7 @@ static void *music_player_thread_fn(void *arg) {
             g_mp.seek_req = 0;
             g_mp.seek_target = 0;
             g_mp.elapsed_sec = 0;
+            g_mp.err_msg[0] = '\0';
             ultraos_audio_music_flush();
         }
         if (g_mp.seek_req) {
@@ -1914,11 +1894,12 @@ static void *music_player_thread_fn(void *arg) {
         g_mp.rate = rate;
         g_mp.bits = bits;
         g_mp.dur_sec = dur;
+        g_mp.err_msg[0] = '\0';
         pthread_mutex_unlock(&g_mp_mtx);
 
         ultraos_audio_music_set_active(1);
         int ended = 0;
-        int rc = mp_decode_wav(path, start_sec, &ended);
+        int rc = mp_decode_native(path, start_sec, &ended);
         if (rc != 0) {
             rc = mp_decode_helper(path, start_sec, &ended);
         }
@@ -1941,8 +1922,14 @@ static void *music_player_thread_fn(void *arg) {
             pthread_mutex_unlock(&g_mp_mtx);
             continue;
         }
-        /* Erro de decodificacao (ex: ffmpeg ausente): avisa e para */
+        /* Erro de decodificacao (formato nao suportado ou arquivo invalido): avisa e para */
         g_mp.playing = 0;
+        g_mp.paused = 0;
+        if (rc != 0) {
+            copy_str(g_mp.err_msg, sizeof(g_mp.err_msg), "Formato não suportado");
+        } else {
+            copy_str(g_mp.err_msg, sizeof(g_mp.err_msg), "Falha na reprodução");
+        }
         pthread_mutex_unlock(&g_mp_mtx);
         ultraos_audio_music_set_active(0);
         break;
@@ -1959,14 +1946,44 @@ static void mp_stop(void) {
         pthread_mutex_unlock(&g_mp_mtx);
         ultraos_audio_music_set_paused(0);
         ultraos_audio_music_set_active(0);
-        pthread_join(g_mp_thread, NULL);
-        g_mp_thread_started = 0;
+        mp_ensure_thread_joined();
     }
     pthread_mutex_lock(&g_mp_mtx);
     g_mp.playing = 0;
     g_mp.paused = 0;
     g_mp.elapsed_sec = 0;
+    g_mp.err_msg[0] = '\0';
     pthread_mutex_unlock(&g_mp_mtx);
+}
+
+static void mp_launch_thread_at(int idx) {
+    mp_ensure_thread_joined();
+    pthread_mutex_lock(&g_mp_mtx);
+    if (g_mp.count <= 0) {
+        pthread_mutex_unlock(&g_mp_mtx);
+        return;
+    }
+    g_mp.idx = (idx + g_mp.count) % g_mp.count;
+    g_mp.playing = 1;
+    g_mp.paused = 0;
+    g_mp.stop_req = 0;
+    g_mp.seek_req = 0;
+    g_mp.seek_target = 0;
+    g_mp.track_change_req = 0;
+    g_mp.elapsed_sec = 0;
+    g_mp.err_msg[0] = '\0';
+    pthread_mutex_unlock(&g_mp_mtx);
+
+    ultraos_audio_music_flush();
+    ultraos_audio_music_set_paused(0);
+    if (pthread_create(&g_mp_thread, NULL, music_player_thread_fn, NULL) == 0) {
+        g_mp_thread_started = 1;
+    } else {
+        pthread_mutex_lock(&g_mp_mtx);
+        g_mp.playing = 0;
+        copy_str(g_mp.err_msg, sizeof(g_mp.err_msg), "Erro ao iniciar player");
+        pthread_mutex_unlock(&g_mp_mtx);
+    }
 }
 
 static void mp_start_from_current_list(app_t *st, int clicked_file_idx) {
@@ -1999,19 +2016,15 @@ static void mp_start_from_current_list(app_t *st, int clicked_file_idx) {
     }
     if (g_mp.count > 0) {
         g_mp.idx = sel_track;
-        g_mp.playing = 1;
-        g_mp.paused = 0;
-        g_mp.elapsed_sec = 0;
         copy_str(g_mp.codec, sizeof(g_mp.codec), "AUDIO");
         g_mp.rate = 48000;
         g_mp.bits = 16;
     }
+    int count = g_mp.count;
     pthread_mutex_unlock(&g_mp_mtx);
 
-    if (g_mp.count > 0) {
-        if (pthread_create(&g_mp_thread, NULL, music_player_thread_fn, NULL) == 0) {
-            g_mp_thread_started = 1;
-        }
+    if (count > 0) {
+        mp_launch_thread_at(sel_track);
     }
 }
 
@@ -2028,6 +2041,7 @@ static void mp_sync_to_app(app_t *st) {
     st->mp_elapsed_sec = g_mp.elapsed_sec;
     copy_str(st->mp_folder, sizeof(st->mp_folder), g_mp.folder);
     copy_str(st->mp_codec, sizeof(st->mp_codec), g_mp.codec);
+    copy_str(st->mp_err, sizeof(st->mp_err), g_mp.err_msg);
     if (g_mp.count > 0 && g_mp.idx >= 0 && g_mp.idx < g_mp.count) {
         copy_str(st->mp_title, sizeof(st->mp_title), g_mp.names[g_mp.idx]);
     }
@@ -2044,7 +2058,13 @@ static void mp_toggle_pause(app_t *st) {
         st->mp_paused = p;
         return;
     }
+    int count = g_mp.count;
+    int idx = g_mp.idx;
     pthread_mutex_unlock(&g_mp_mtx);
+
+    if (count > 0 && !st->offline_mock) {
+        mp_launch_thread_at(idx);
+    }
 }
 
 static void mp_step_track(int delta) {
@@ -2053,12 +2073,19 @@ static void mp_step_track(int delta) {
         g_mp.track_change_idx = (g_mp.idx + delta + g_mp.count) % g_mp.count;
         g_mp.track_change_req = 1;
         g_mp.paused = 0;
+        g_mp.err_msg[0] = '\0';
         mp_kill_decoder_locked();
         pthread_mutex_unlock(&g_mp_mtx);
         ultraos_audio_music_set_paused(0);
         return;
     }
+    int count = g_mp.count;
+    int next_idx = (count > 0) ? ((g_mp.idx + delta + count) % count) : 0;
     pthread_mutex_unlock(&g_mp_mtx);
+
+    if (count > 0) {
+        mp_launch_thread_at(next_idx);
+    }
 }
 
 static void mp_seek_delta(int delta_sec) {
@@ -3839,13 +3866,20 @@ static void draw_music_player_view(uint32_t *dst, const app_t *st, double t, flo
     draw_round_border(dst, tx + 2, 484, p2w - 4, 50, 10, 2, RGB(245, 168, 76), 150);
     draw_utf8_centered_glow(dst, &UF_SM, tx, 482, p2w, 54, pill2, RGB(255, 192, 114), 50);
 
-    char pill3[96];
-    snprintf(pill3, sizeof(pill3), "ES9018K2M · %s · VOL %d%%",
-             st->mp_paused ? "PAUSADO" : (st->mp_playing ? "TOCANDO" : "PARADO"),
-             st->cfg.volume_pct);
+    char pill3[128];
+    uint32_t pill3_col = RGB(214, 224, 234);
+    if (st->mp_err[0]) {
+        snprintf(pill3, sizeof(pill3), "ES9018K2M · %.88s", st->mp_err);
+        pill3_col = RGB(255, 168, 132);
+    } else {
+        snprintf(pill3, sizeof(pill3), "ES9018K2M · %s · VOL %d%%",
+                 st->mp_paused ? "PAUSADO" : (st->mp_playing ? "TOCANDO" : "PARADO"),
+                 st->cfg.volume_pct);
+    }
     int p3w = measure_utf8(&UF_SM, pill3) + 46;
+    if (p3w > 780) p3w = 780;
     draw_recess_panel(dst, tx, 552, p3w, 54);
-    draw_utf8_centered_shadow(dst, &UF_SM, tx, 552, p3w, 54, pill3, RGB(214, 224, 234));
+    draw_utf8_centered_shadow(dst, &UF_SM, tx, 552, p3w, 54, pill3, pill3_col);
 
     /* 3. Osciloscopio amplo rebaixado com grade e duas ondas vivas */
     const int ox = 68, oy = 716, ow = 1464, oh = 296;
@@ -3948,18 +3982,28 @@ static void draw_music_player_view(uint32_t *dst, const app_t *st, double t, flo
     /* 5. Controles de transporte CNC (|<, Play/Pause com anel ciano->ambar, >|) */
     const int pby = 1266;
     draw_plate_panel(dst, 514, pby - 52, 146, 104);
-    draw_utf8_centered_shadow(dst, &UF_LG, 514, pby - 52, 146, 104, "|<", RGB(230, 238, 246));
+    fill_round_rect_alpha(dst, 570, pby - 14, 8, 34, 2, RGB(4, 6, 8), 165);
+    fill_triangle_aa(dst, 579.0f, (float)pby + 3.0f, 608.0f, (float)pby - 14.0f, 608.0f, (float)pby + 20.0f, RGB(4, 6, 8), 165);
+    fill_round_rect_alpha(dst, 568, pby - 17, 8, 34, 2, RGB(232, 240, 248), 248);
+    fill_triangle_aa(dst, 577.0f, (float)pby, 606.0f, (float)pby - 17.0f, 606.0f, (float)pby + 17.0f, RGB(232, 240, 248), 248);
 
     draw_plate_panel(dst, 940, pby - 52, 146, 104);
-    draw_utf8_centered_shadow(dst, &UF_LG, 940, pby - 52, 146, 104, ">|", RGB(230, 238, 246));
+    fill_triangle_aa(dst, 996.0f, (float)pby - 14.0f, 996.0f, (float)pby + 20.0f, 1025.0f, (float)pby + 3.0f, RGB(4, 6, 8), 165);
+    fill_round_rect_alpha(dst, 1026, pby - 14, 8, 34, 2, RGB(4, 6, 8), 165);
+    fill_triangle_aa(dst, 994.0f, (float)pby - 17.0f, 994.0f, (float)pby + 17.0f, 1023.0f, (float)pby, RGB(232, 240, 248), 248);
+    fill_round_rect_alpha(dst, 1024, pby - 17, 8, 34, 2, RGB(232, 240, 248), 248);
 
     blit_rgba_alpha(dst, 800 - UI_DIAL_SZ / 2, pby - UI_DIAL_SZ / 2,
                     ui_spr_u32(UI_OFF_DIAL_ACTIVE), UI_DIAL_SZ, UI_DIAL_SZ, 255, 0, 0);
     if (st->mp_paused || !st->mp_playing) {
-        draw_utf8_centered_shadow(dst, &UF_XL, 800 - 40, pby - 40, 80, 80, "▶", RGB(244, 248, 252));
+        /* Triangulo Play geometrico opticamente centralizado no dial CNC */
+        fill_triangle_aa(dst, 782.0f, (float)pby - 24.0f, 782.0f, (float)pby + 30.0f, 828.0f, (float)pby + 3.0f, RGB(4, 6, 8), 170);
+        fill_triangle_aa(dst, 780.0f, (float)pby - 27.0f, 780.0f, (float)pby + 27.0f, 826.0f, (float)pby, RGB(244, 248, 252), 252);
     } else {
-        fill_round_rect_alpha(dst, 800 - 20, pby - 26, 14, 52, 3, RGB(244, 248, 252), 250);
-        fill_round_rect_alpha(dst, 800 + 6,  pby - 26, 14, 52, 3, RGB(244, 248, 252), 250);
+        fill_round_rect_alpha(dst, 800 - 18, pby - 23, 14, 52, 3, RGB(4, 6, 8), 165);
+        fill_round_rect_alpha(dst, 800 + 8,  pby - 23, 14, 52, 3, RGB(4, 6, 8), 165);
+        fill_round_rect_alpha(dst, 800 - 20, pby - 26, 14, 52, 3, RGB(244, 248, 252), 252);
+        fill_round_rect_alpha(dst, 800 + 6,  pby - 26, 14, 52, 3, RGB(244, 248, 252), 252);
     }
 }
 
@@ -5402,6 +5446,7 @@ int main(int argc, char **argv) {
                       strcmp(argv[1], "--test-render-ota") == 0 ||
                       strcmp(argv[1], "--test-render-osk") == 0 ||
                       strcmp(argv[1], "--test-render-music") == 0 ||
+                      strcmp(argv[1], "--test-render-music-paused") == 0 ||
                       strcmp(argv[1], "--test-render-music-list") == 0 ||
                       strcmp(argv[1], "--test-render-ra") == 0 ||
                       strcmp(argv[1], "--test-render-ra-logged") == 0)) {
@@ -5426,7 +5471,8 @@ int main(int argc, char **argv) {
             st.cat = CAT_MUSICA;
             st.view = VIEW_XMB;
             st.sel[CAT_MUSICA] = 0;
-        } else if (strcmp(argv[1], "--test-render-music") == 0) {
+        } else if (strcmp(argv[1], "--test-render-music") == 0 ||
+                   strcmp(argv[1], "--test-render-music-paused") == 0) {
             st.cat = CAT_MUSICA;
             st.view = VIEW_MUSIC_PLAYER;
             copy_str(st.music_subpath, sizeof(st.music_subpath), "Synthwave");
@@ -5438,7 +5484,7 @@ int main(int argc, char **argv) {
             st.mp_dur_sec = 298;
             st.mp_elapsed_sec = 134;
             st.mp_playing = 1;
-            st.mp_paused = 0;
+            st.mp_paused = (strcmp(argv[1], "--test-render-music-paused") == 0) ? 1 : 0;
             st.mp_track_idx = 1;
             st.mp_track_count = 12;
         } else if (strcmp(argv[1], "--test-render-ra") == 0) {
@@ -5468,9 +5514,9 @@ int main(int argc, char **argv) {
             st.cat = CAT_SISTEMA;
             st.view = VIEW_OTA;
             copy_str(st.ota_state, sizeof(st.ota_state), "AVAILABLE");
-            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.5.1");
-            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.5.1-sd-p1.zip");
-            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.5.1");
+            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.5.2");
+            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.5.2-sd-p1.zip");
+            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.5.2");
             st.ota_size = 2245120L;
             st.ota_progress = 64;
             st.ota_has_backup = 1;

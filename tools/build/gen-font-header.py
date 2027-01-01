@@ -9,7 +9,7 @@ import os
 import sys
 from PIL import Image, ImageDraw, ImageFont
 
-EXTRA_CHARS = "ÁÀÂÃÉÊÍÓÔÕÚÇáàâãéêíóôõúç°·—•★☆✓×←→↑↓"
+EXTRA_CHARS = "ÁÀÂÃÉÊÍÓÔÕÚÇáàâãéêíóôõúç°·—•★☆✓×←→↑↓▶"
 
 SANS_BOLD_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",

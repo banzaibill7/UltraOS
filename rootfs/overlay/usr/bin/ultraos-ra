@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.5.1 - Helper RetroAchievements (login por token, perfil e logout)
+# UltraOS 0.5.2 - Helper RetroAchievements (login por token, perfil e logout)
 # Uso:
 #   ultraos-ra status
 #   ultraos-ra login <usuario> <senha>
@@ -91,7 +91,7 @@ case "$cmd" in
 		;;
 	logout)
 		write_cfg "0" "" "" "0" "0" "Conta desconectada"
-		printf '=== UltraOS 0.5.1 RA logout ===\n' > "$LOG_FILE"
+		printf '=== UltraOS 0.5.2 RA logout ===\n' > "$LOG_FILE"
 		;;
 	login)
 		user="${2:-}"
@@ -106,7 +106,7 @@ case "$cmd" in
 			exit 1
 		fi
 		ca="$(find_ca || true)"
-		printf '=== UltraOS 0.5.1 RA login (%s) ===\n' "$user" > "$LOG_FILE"
+		printf '=== UltraOS 0.5.2 RA login (%s) ===\n' "$user" > "$LOG_FILE"
 		if [ -n "$ca" ]; then
 			body="$("$curl_bin" -sS --connect-timeout 10 --max-time 25 --cacert "$ca" \
 				--data-urlencode "r=login2" \

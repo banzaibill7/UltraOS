@@ -1,5 +1,5 @@
 /*
- * UltraOS 0.5.1 - Audio nativo ALSA direto para ESS ES9018K2M + SFX PS5 + Musica Hi-Fi
+ * UltraOS 0.5.2 - Audio nativo ALSA direto para ESS ES9018K2M + SFX PS5 + Musica Hi-Fi
  *
  * Zero dependencias externas: usa apenas <sound/asound.h> + pthread + libm.
  *   - Abre /dev/snd/pcmC0D0p sob demanda e fecha apos ~1.5 s ocioso.
@@ -927,7 +927,10 @@ static void *audio_thread_fn(void *arg) {
         }
 
         if (music_frames > 0) {
-            if (vol_pct <= 0) continue;
+            if (vol_pct <= 0) {
+                usleep((useconds_t)((music_frames * 1000000u) / 48000u));
+                continue;
+            }
             if (pcm_fd < 0) {
                 pthread_mutex_lock(&g_mtx);
                 if (g_suspended || g_quit) {
@@ -943,6 +946,7 @@ static void *audio_thread_fn(void *arg) {
                     g_pcm_open = 0;
                     pthread_cond_broadcast(&g_cond);
                     pthread_mutex_unlock(&g_mtx);
+                    usleep((useconds_t)((music_frames * 1000000u) / 48000u));
                     continue;
                 }
             }
@@ -999,7 +1003,7 @@ int ultraos_audio_init(int offline) {
 
     FILE *fp = fopen("/run/ultraos-audio.log", "w");
     if (fp) {
-        fprintf(fp, "UltraOS 0.5.1 ALSA init\n");
+        fprintf(fp, "UltraOS 0.5.2 ALSA init\n");
         fclose(fp);
     }
 

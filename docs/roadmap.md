@@ -82,7 +82,7 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell `0.2`, Emulação `0.3`, Wi-Fi/OTA `0.4.1`, GB/GBC `0.4.2`, GBA/SNES/MD `0.4.3`, Visual `0.4.4`, Energia/XMB `0.4.5`, Player Hi-Fi/RA/Shaders `0.5` validados; `0.5.1` pronto localmente)*
+## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell `0.2`, Emulação `0.3`, Wi-Fi/OTA `0.4.1`, GB/GBC `0.4.2`, GBA/SNES/MD `0.4.3`, Visual `0.4.4`, Energia/XMB `0.4.5`, Player Hi-Fi/RA/Shaders `0.5` e `0.5.1` validados; `0.5.2` pronto localmente)*
 
 **Objetivo:** entregar a experiência completa do **UltraOS v1.0** em **1600×1440 (10:9)**, 100% navegável por botões físicos (sem touchscreen).
 
@@ -97,10 +97,14 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
   - ✅ **Repaginada visual anodizada & UX de ROMs (`0.4.4`):** placas de alumínio grafite escovado espessas com sombras e sulcos usinados, painel superior de 4 baias (`ULTRAOS` com rebites, analisador colorido *flat* de 8 barras, bolso OLED de temperatura com dígitos maiores/`°C` menor e escala vernier fiel, e status limpo sem `%` de bateria), dial CNC radial ciano→âmbar, ícones 3D metálicos, cursor de 2 peças com junta vertical junto ao LED, moldura chanfrada grossa com 4 placas de canto arredondadas e aparafusadas, pílula OLED de especificações, barra LED 24 segmentos, remoção da barra inferior de legenda de atalhos, nomes limpos de ROMs e inicialização direta de `.zip` — **validado em hardware real**.
   - ✅ **Ajustes de energia, áudio, RetroArch XMB e lista de plataformas (`0.4.5`):** correção do encerramento pelos botões **Desligar** e **Reiniciar** da interface (`do_poweroff`/`do_reboot`), curva perceptual de volume DAC ES9018K2M via TLV dB, troca da UI in-game do RetroArch para **XMB** (`0.75`), pílula OLED exibindo emulador + runtime, remoção de contadores/siglas à direita das plataformas, `SNES` → `Super Nintendo` e ordenação por tipo, empresa e data de lançamento — **validado em hardware real**.
   - ✅ **Player Hi-Fi, RetroAchievements, Shaders padrão e RetroArch manual (`0.5`):** círculo translúcido no painel lateral, volume DAC equilibrado (`-6,0 dB`), shaders padrão (`lcd3x.glslp`/`fakelottes.glslp`, toggle `L3 + B`), **Sistema → Abrir RetroArch**, Player Hi-Fi com osciloscópio duplo/anéis holográficos e tela RetroAchievements com login via token oficial — **validado em hardware real**.
-  - 🟡 **Rolagem rápida `L2`/`R2`, correção de pastas de música e ordem por empresa (`0.5.1`):**
+  - ✅ **Rolagem rápida `L2`/`R2`, correção de pastas de música e ordem por empresa (`0.5.1`):**
     - Rolagem de **7 em 7 itens** com **`L2` / `R2`** em todas as listas e menus (XMB, ROMs, Música, Wi-Fi, OTA e Menu Rápido; no Player Hi-Fi busca ±30 s);
-    - Correção de `scan_folder()` (`mode == 3`) para detectar e exibir pastas e subpastas dentro de `/music/` (incluindo `Music`/`MUSIC`), mais formatos de áudio (`.flac`, `.wav`, `.mp3`, `.ogg`, `.oga`, `.opus`, `.m4a`, `.aac`, `.alac`, `.aiff`, `.aif`, `.wma`, `.ape`, `.wv`, `.dsf`, `.dff`, `.mp2`, `.mka`, `.webm`) e fallback `mpv` em `ultraos-music`;
+    - Correção de `scan_folder()` (`mode == 3`) para detectar e exibir pastas e subpastas dentro de `/music/` (incluindo `Music`/`MUSIC`), mais formatos de áudio e fallback `mpv` em `ultraos-music`;
     - Nova ordenação das 20 plataformas por **Empresa → Portáteis → Mesa** (`Nintendo`, `Sega`, `Sony`, `NEC`, `SNK`, `Arcade (FBNeo)`, `PICO-8`).
+  - 🟡 **Decodificador Hi-Fi nativo e ícones geométricos do player (`0.5.2`):**
+    - Decodificadores pure-C embarcados (`dr_flac`, `dr_mp3`, `dr_wav`, `stb_vorbis` em `src/libs/ultraos_music_dec.{c,h}`), eliminando a dependência de `ffmpeg`/`mpv` CLI inexistentes no `/stock` para **FLAC, MP3, WAV e OGG Vorbis** com reamostragem linear contínua para 48 kHz estéreo e seek instantâneo in-place;
+    - Correção do bug de EOF em `mp_decode_helper()` (não avança mais de faixa em falha `exit 127` / 0 bytes) e aviso visível `"Formato não suportado"` na pílula OLED do player, além de sleep proporcional ao mutar (`vol_pct == 0`);
+    - Ícones geométricos anti-aliased (`fill_triangle_aa()` 4×4) para **Play**, **Pause**, **Prev (`|<`)** e **Next (`>|`)** com sombra de profundidade no dial CNC, além do glifo `▶` adicionado ao atlas de fonte.
   - **Ports** (PortMaster + camada `armhf` 32-bit) *(próxima fase)*.
   - *(Planejado após estabilização)* Migração gradual para userland/cores **Buildroot standalone (Método 2)**.
 - **Critério de conclusão:** uso diário completo a partir do cartão microSD comum sem depender de SSH.

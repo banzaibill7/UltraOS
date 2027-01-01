@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.5.1 - Helper de decodificacao e metadados para Player Hi-Fi (48 kHz estereo s16le)
+# UltraOS 0.5.2 - Helper de decodificacao e metadados para Player Hi-Fi (48 kHz estereo s16le)
 # Uso:
 #   ultraos-music probe <arquivo>
 #   ultraos-music decode <arquivo> <inicio_segundos>
