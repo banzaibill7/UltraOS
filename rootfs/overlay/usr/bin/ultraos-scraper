@@ -1,0 +1,904 @@
+#!/bin/sh
+# UltraOS 0.6 - Helper SteamGridDB Scraper (API v2, busca, galeria, thumbs e lote)
+#
+# Subcomandos:
+#   status
+#   set-key <api_key>
+#   search <query>
+#   images <game_id> [grids|logos|heroes|icons]
+#   fetch-thumbs <start_idx> <count>
+#   apply <full_url> <dest_base_no_ext> [mime]
+#   batch <platforms_csv> <overwrite_0_1> [grids|logos|heroes|icons]
+#   clear-cache
+#   parse-test-search <json_file>
+#   parse-test-images <json_file>
+#
+# Seguranca: nunca grava a API Key em logs nem a expoe na linha de comando do curl (usa stdin -K -).
+
+export LD_LIBRARY_PATH="/stock/usr/lib"
+
+CFG_FILE="/data/ultraos-scraper.cfg"
+SD_KEY_FILE="/mnt/sd/steamgriddb-key.txt"
+STATUS_FILE="/run/ultraos-scraper.status"
+RESULTS_TSV="/run/ultraos-scraper-results.tsv"
+IMAGES_TSV="/run/ultraos-scraper-images.tsv"
+THUMBS_DIR="/tmp/ultraos-sgdb-thumbs"
+LOG_FILE="/data/ultraos-scraper.log"
+API_BASE="https://www.steamgriddb.com/api/v2"
+
+mkdir -p /data /run /tmp "$THUMBS_DIR" 2>/dev/null || true
+
+find_curl() {
+	for c in /stock/usr/bin/curl /stock/bin/curl; do
+		if [ -x "$c" ]; then
+			printf '%s' "$c"
+			return 0
+		fi
+	done
+	c="$(command -v curl 2>/dev/null || true)"
+	if [ -n "$c" ] && [ -x "$c" ]; then
+		printf '%s' "$c"
+		return 0
+	fi
+	return 1
+}
+
+get_ca_bundle() {
+	for f in \
+		/stock/etc/ssl/cacert.pem.system \
+		/stock/etc/ssl/certs/ca-certificates.crt \
+		/etc/ssl/certs/ca-certificates.crt \
+		/run/rocknix/cacert.pem \
+		/stock/etc/ssl/cacert.pem \
+		/stock/etc/pki/tls/certs/ca-bundle.crt; do
+		if [ -f "$f" ]; then
+			printf '%s' "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+trim_key() {
+	printf '%s' "$1" | tr -d ' \t\r\n'
+}
+
+get_key() {
+	if [ -r "$CFG_FILE" ]; then
+		v="$(sed -n 's/^SGDB_API_KEY=//p' "$CFG_FILE" | head -n 1 | tr -d ' \t\r\n')"
+		if [ -n "$v" ]; then
+			printf '%s' "$v"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+key_hint() {
+	k="$1"
+	l="${#k}"
+	if [ "$l" -le 0 ]; then
+		printf ''
+	elif [ "$l" -le 6 ]; then
+		printf '****'
+	else
+		tail4="$(printf '%s' "$k" | awk '{ print substr($0, length($0)-3) }')"
+		printf '****%s' "$tail4"
+	fi
+}
+
+import_sd_key() {
+	cur="$(get_key || true)"
+	[ -n "$cur" ] && return 0
+	[ -r "$SD_KEY_FILE" ] || return 0
+	sk="$(head -n 1 "$SD_KEY_FILE" 2>/dev/null | tr -d ' \t\r\n' || true)"
+	[ -n "$sk" ] || return 0
+	save_key "$sk"
+}
+
+save_key() {
+	k="$(trim_key "$1")"
+	umask 077
+	tmp="${CFG_FILE}.tmp"
+	if [ -n "$k" ]; then
+		printf 'SGDB_API_KEY=%s\n' "$k" > "$tmp"
+		chmod 0600 "$tmp" 2>/dev/null || true
+		mv -f "$tmp" "$CFG_FILE"
+	else
+		rm -f "$CFG_FILE" "$tmp"
+	fi
+}
+
+write_status() {
+	st="$1"
+	prog="$2"
+	done_c="$3"
+	total_c="$4"
+	saved_c="$5"
+	msg="$6"
+	k="$(get_key || true)"
+	if [ -n "$k" ]; then
+		hk="1"
+		kh="$(key_hint "$k")"
+	else
+		hk="0"
+		kh=""
+	fi
+	msg_clean="$(printf '%s' "$msg" | tr '\r\n' '  ')"
+	{
+		printf 'STATE=%s\n' "$st"
+		printf 'HAS_KEY=%s\n' "$hk"
+		printf 'KEY_HINT=%s\n' "$kh"
+		printf 'PROGRESS=%s\n' "$prog"
+		printf 'DONE_CNT=%s\n' "$done_c"
+		printf 'TOTAL_CNT=%s\n' "$total_c"
+		printf 'SAVED_CNT=%s\n' "$saved_c"
+		printf 'MSG=%s\n' "$msg_clean"
+	} > "${STATUS_FILE}.tmp"
+	mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE"
+}
+
+url_encode() {
+	LC_ALL=C awk -v s="$1" '
+		BEGIN {
+			for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+			out = ""
+			n = length(s)
+			for (i = 1; i <= n; i++) {
+				ch = substr(s, i, 1)
+				if (ch ~ /[A-Za-z0-9._~-]/) {
+					out = out ch
+				} else {
+					out = out sprintf("%%%02X", ord[ch])
+				}
+			}
+			print out
+		}
+	'
+}
+
+sgdb_get_json() {
+	url="$1"
+	out_file="$2"
+	curl_bin="$(find_curl || true)"
+	if [ -z "$curl_bin" ]; then
+		printf '000'
+		return 1
+	fi
+	key="$(get_key || true)"
+	if [ -z "$key" ]; then
+		printf '401'
+		return 1
+	fi
+	esc_key="$(printf '%s' "$key" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	ca="$(get_ca_bundle || true)"
+	if [ -n "$ca" ]; then
+		code="$(printf 'header = "Authorization: Bearer %s"\n' "$esc_key" | \
+			"$curl_bin" -sS -K - --connect-timeout 10 --max-time 25 --cacert "$ca" \
+			-o "$out_file" -w '%{http_code}' "$url" 2>>"$LOG_FILE" || true)"
+	else
+		code="$(printf 'header = "Authorization: Bearer %s"\n' "$esc_key" | \
+			"$curl_bin" -sS -K - --connect-timeout 10 --max-time 25 \
+			-o "$out_file" -w '%{http_code}' "$url" 2>>"$LOG_FILE" || true)"
+	fi
+	printf '%s' "${code:-000}"
+	[ "${code:-000}" = "200" ]
+}
+
+# Parser JSON puro em POSIX/BusyBox awk para /search/autocomplete
+parse_search_json() {
+	awk '
+		function is_leap(y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) }
+		function unix_year(ts,    days, y, dy) {
+			if (ts <= 0) return ""
+			days = int(ts / 86400)
+			y = 1970
+			while (days >= 0) {
+				dy = is_leap(y) ? 366 : 365
+				if (days < dy) return y
+				days -= dy
+				y++
+			}
+			return y
+		}
+		function clean_field(s) {
+			gsub(/[\t\r\n]+/, " ", s)
+			gsub(/^ +| +$/, "", s)
+			return s
+		}
+		function read_str(buf, pos,    n, c, esc, res, hex) {
+			# pos aponta para a aspa de abertura
+			n = length(buf)
+			pos++
+			res = ""
+			esc = 0
+			while (pos <= n) {
+				c = substr(buf, pos, 1)
+				if (esc) {
+					if (c == "/" || c == "\"" || c == "\\") res = res c
+					else if (c == "n" || c == "r" || c == "t") res = res " "
+					else if (c == "b" || c == "f") res = res ""
+					else if (c == "u") {
+						pos += 4
+					} else res = res c
+					esc = 0
+				} else if (c == "\\") {
+					esc = 1
+				} else if (c == "\"") {
+					last_pos = pos
+					return res
+				} else {
+					res = res c
+				}
+				pos++
+			}
+			last_pos = pos
+			return res
+		}
+		function skip_ws(buf, pos,    n, c) {
+			n = length(buf)
+			while (pos <= n) {
+				c = substr(buf, pos, 1)
+				if (c == " " || c == "\t" || c == "\n" || c == "\r") pos++
+				else break
+			}
+			return pos
+		}
+		function reset_rec() {
+			rec_id = ""
+			rec_name = ""
+			rec_date = 0
+			rec_ver = "0"
+		}
+		function flush_rec() {
+			if (rec_id != "" && rec_name != "" && emitted < 48) {
+				yr = (rec_date > 0) ? unix_year(rec_date) : ""
+				print rec_id "\t" clean_field(rec_name) "\t" yr "\t" rec_ver
+				emitted++
+			}
+			reset_rec()
+		}
+		{ raw = raw $0 " " }
+		END {
+			n = length(raw)
+			i = 1
+			depth = 0
+			in_data = 0
+			arr_depth = 0
+			expect_val = 0
+			cur_key = ""
+			emitted = 0
+			reset_rec()
+			while (i <= n) {
+				c = substr(raw, i, 1)
+				if (c == " " || c == "\t" || c == "\n" || c == "\r") { i++; continue }
+				if (c == "{") {
+					depth++
+					if (depth == 2 && in_data) reset_rec()
+					expect_val = 0
+					i++
+				} else if (c == "}") {
+					if (depth == 2 && in_data) flush_rec()
+					depth--
+					expect_val = 0
+					i++
+				} else if (c == "[") {
+					if (depth == 1 && expect_val && cur_key == "data") {
+						in_data = 1
+						arr_depth = 1
+					} else if (in_data) {
+						arr_depth++
+					}
+					expect_val = 0
+					i++
+				} else if (c == "]") {
+					if (in_data) {
+						arr_depth--
+						if (arr_depth <= 0) in_data = 0
+					}
+					expect_val = 0
+					i++
+				} else if (c == ":") {
+					expect_val = 1
+					i++
+				} else if (c == ",") {
+					expect_val = 0
+					i++
+				} else if (c == "\"") {
+					val = read_str(raw, i)
+					i = last_pos + 1
+					if (!expect_val) {
+						cur_key = val
+					} else {
+						if (in_data && depth == 2) {
+							if (cur_key == "name") rec_name = val
+						}
+						expect_val = 0
+					}
+				} else {
+					j = i
+					while (j <= n) {
+						ch = substr(raw, j, 1)
+						if (ch == "," || ch == "}" || ch == "]" || ch == " " || ch == "\t" || ch == "\n" || ch == "\r") break
+						j++
+					}
+					tok = substr(raw, i, j - i)
+					if (expect_val && in_data && depth == 2) {
+						if (cur_key == "id") rec_id = tok
+						else if (cur_key == "release_date" && tok ~ /^-?[0-9]+$/) rec_date = tok + 0
+						else if (cur_key == "verified") rec_ver = (tok == "true") ? "1" : "0"
+					}
+					expect_val = 0
+					i = j
+				}
+			}
+		}
+	' "$1"
+}
+
+# Parser JSON puro em POSIX/BusyBox awk para /grids|logos|heroes|icons/game/{id}
+# Captura SOMENTE campos em obj_depth == 2 (ignora objetos aninhados como "author": {...}).
+parse_images_json() {
+	awk '
+		function clean_field(s) {
+			gsub(/[\t\r\n]+/, " ", s)
+			gsub(/^ +| +$/, "", s)
+			return s
+		}
+		function read_str(buf, pos,    n, c, esc, res) {
+			n = length(buf)
+			pos++
+			res = ""
+			esc = 0
+			while (pos <= n) {
+				c = substr(buf, pos, 1)
+				if (esc) {
+					if (c == "/" || c == "\"" || c == "\\") res = res c
+					else if (c == "n" || c == "r" || c == "t") res = res " "
+					else if (c == "u") pos += 4
+					else res = res c
+					esc = 0
+				} else if (c == "\\") {
+					esc = 1
+				} else if (c == "\"") {
+					last_pos = pos
+					return res
+				} else {
+					res = res c
+				}
+				pos++
+			}
+			last_pos = pos
+			return res
+		}
+		function reset_rec() {
+			rec_id = ""
+			rec_w = "0"
+			rec_h = "0"
+			rec_style = ""
+			rec_mime = ""
+			rec_thumb = ""
+			rec_url = ""
+		}
+		function flush_rec() {
+			if (rec_id != "" && (rec_url != "" || rec_thumb != "") && emitted < 48) {
+				if (rec_thumb == "") rec_thumb = rec_url
+				if (rec_url == "") rec_url = rec_thumb
+				print rec_id "\t" rec_w "\t" rec_h "\t" clean_field(rec_style) "\t" clean_field(rec_mime) "\t" clean_field(rec_thumb) "\t" clean_field(rec_url)
+				emitted++
+			}
+			reset_rec()
+		}
+		{ raw = raw $0 " " }
+		END {
+			n = length(raw)
+			i = 1
+			depth = 0
+			in_data = 0
+			arr_depth = 0
+			expect_val = 0
+			cur_key = ""
+			emitted = 0
+			reset_rec()
+			while (i <= n) {
+				c = substr(raw, i, 1)
+				if (c == " " || c == "\t" || c == "\n" || c == "\r") { i++; continue }
+				if (c == "{") {
+					depth++
+					if (depth == 2 && in_data) reset_rec()
+					expect_val = 0
+					i++
+				} else if (c == "}") {
+					if (depth == 2 && in_data) flush_rec()
+					depth--
+					expect_val = 0
+					i++
+				} else if (c == "[") {
+					if (depth == 1 && expect_val && cur_key == "data") {
+						in_data = 1
+						arr_depth = 1
+					} else if (in_data) {
+						arr_depth++
+					}
+					expect_val = 0
+					i++
+				} else if (c == "]") {
+					if (in_data) {
+						arr_depth--
+						if (arr_depth <= 0) in_data = 0
+					}
+					expect_val = 0
+					i++
+				} else if (c == ":") {
+					expect_val = 1
+					i++
+				} else if (c == ",") {
+					expect_val = 0
+					i++
+				} else if (c == "\"") {
+					val = read_str(raw, i)
+					i = last_pos + 1
+					if (!expect_val) {
+						cur_key = val
+					} else {
+						if (in_data && depth == 2) {
+							if (cur_key == "style") rec_style = val
+							else if (cur_key == "mime") rec_mime = val
+							else if (cur_key == "thumb") rec_thumb = val
+							else if (cur_key == "url") rec_url = val
+						}
+						expect_val = 0
+					}
+				} else {
+					j = i
+					while (j <= n) {
+						ch = substr(raw, j, 1)
+						if (ch == "," || ch == "}" || ch == "]" || ch == " " || ch == "\t" || ch == "\n" || ch == "\r") break
+						j++
+					}
+					tok = substr(raw, i, j - i)
+					if (expect_val && in_data && depth == 2) {
+						if (cur_key == "id") rec_id = tok
+						else if (cur_key == "width" && tok ~ /^[0-9]+$/) rec_w = tok
+						else if (cur_key == "height" && tok ~ /^[0-9]+$/) rec_h = tok
+					}
+					expect_val = 0
+					i = j
+				}
+			}
+		}
+	' "$1"
+}
+
+download_thumb_one() {
+	img_id="$1"
+	url="$2"
+	[ -n "$img_id" ] && [ -n "$url" ] || return 0
+	dest="$THUMBS_DIR/${img_id}.img"
+	if [ -s "$dest" ]; then
+		return 0
+	fi
+	curl_bin="$(find_curl || true)"
+	[ -n "$curl_bin" ] || return 1
+	ca="$(get_ca_bundle || true)"
+	tmp="${dest}.tmp.$$"
+	if [ -n "$ca" ]; then
+		"$curl_bin" -fsSL --connect-timeout 8 --max-time 18 --cacert "$ca" -o "$tmp" "$url" 2>/dev/null || true
+	else
+		"$curl_bin" -fsSL --connect-timeout 8 --max-time 18 -o "$tmp" "$url" 2>/dev/null || true
+	fi
+	sz="$(wc -c < "$tmp" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+	if [ "${sz:-0}" -gt 100 ]; then
+		mv -f "$tmp" "$dest"
+	else
+		rm -f "$tmp"
+	fi
+}
+
+fetch_thumbs_range() {
+	start_idx="${1:-0}"
+	count="${2:-8}"
+	[ -r "$IMAGES_TSV" ] || return 1
+	mkdir -p "$THUMBS_DIR" 2>/dev/null || true
+	sline=$((start_idx + 1))
+	eline=$((start_idx + count))
+	npar=0
+	sed -n "${sline},${eline}p" "$IMAGES_TSV" | while IFS='	' read -r iid w h style mime turl furl; do
+		[ -n "$iid" ] && [ -n "$turl" ] || continue
+		download_thumb_one "$iid" "$turl" &
+		npar=$((npar + 1))
+		if [ "$npar" -ge 4 ]; then
+			wait
+			npar=0
+		fi
+	done
+	wait
+	return 0
+}
+
+apply_image() {
+	url="$1"
+	dest_base="$2"
+	mime="${3:-}"
+	quiet="${4:-0}"
+	if [ -z "$url" ] || [ -z "$dest_base" ]; then
+		[ "$quiet" = "1" ] || write_status "ERROR" 0 0 0 0 "Parâmetros inválidos para salvar arte"
+		return 1
+	fi
+	ext="png"
+	case "$mime" in
+		*jpeg*|*jpg*) ext="jpg" ;;
+		*png*) ext="png" ;;
+		*)
+			case "$url" in
+				*.jpg|*.JPG|*.jpeg|*.JPEG|*.jpg\?*|*.jpeg\?*) ext="jpg" ;;
+			esac
+			;;
+	esac
+	curl_bin="$(find_curl || true)"
+	if [ -z "$curl_bin" ]; then
+		[ "$quiet" = "1" ] || write_status "ERROR" 0 0 0 0 "curl ausente em /stock"
+		return 1
+	fi
+	dest_dir="$(dirname "$dest_base")"
+	mkdir -p "$dest_dir" 2>/dev/null || true
+	dest="${dest_base}.${ext}"
+	tmp="${dest}.tmp.$$"
+	ca="$(get_ca_bundle || true)"
+	if [ -n "$ca" ]; then
+		"$curl_bin" -fsSL --connect-timeout 10 --max-time 30 --cacert "$ca" -o "$tmp" "$url" 2>>"$LOG_FILE" || true
+	else
+		"$curl_bin" -fsSL --connect-timeout 10 --max-time 30 -o "$tmp" "$url" 2>>"$LOG_FILE" || true
+	fi
+	sz="$(wc -c < "$tmp" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+	if [ "${sz:-0}" -le 100 ]; then
+		rm -f "$tmp"
+		[ "$quiet" = "1" ] || write_status "ERROR" 0 0 0 0 "Falha ao baixar imagem"
+		return 1
+	fi
+	rm -f "${dest_base}.png" "${dest_base}.jpg" "${dest_base}.jpeg"
+	mv -f "$tmp" "$dest"
+	sync
+	[ "$quiet" = "1" ] || write_status "OK" 100 1 1 1 "Arte salva com sucesso"
+	return 0
+}
+
+platform_query_name() {
+	case "$1" in
+		gb) echo "Nintendo Game Boy" ;;
+		gbc) echo "Game Boy Color" ;;
+		gba) echo "Game Boy Advance" ;;
+		nds) echo "Nintendo DS" ;;
+		nes) echo "Nintendo Entertainment System" ;;
+		snes) echo "Super Nintendo" ;;
+		n64) echo "Nintendo 64" ;;
+		gamegear) echo "Sega Game Gear" ;;
+		mastersystem) echo "Sega Master System" ;;
+		megadrive) echo "Sega Mega Drive" ;;
+		segacd) echo "Sega CD" ;;
+		sega32x) echo "Sega 32X" ;;
+		saturn) echo "Sega Saturn" ;;
+		dreamcast) echo "Sega Dreamcast" ;;
+		psp) echo "PlayStation Portable" ;;
+		psx) echo "Sony PlayStation" ;;
+		pcengine) echo "PC Engine TurboGrafx-16" ;;
+		neogeo) echo "Neo Geo" ;;
+		fbneo) echo "Arcade" ;;
+		pico8) echo "PICO-8" ;;
+		*) echo "$1" ;;
+	esac
+}
+
+resolve_rom_dir() {
+	sys="$1"
+	for cand in $sys $(case "$sys" in
+		nes) echo "fc" ;;
+		snes) echo "sfc" ;;
+		gamegear) echo "gg" ;;
+		mastersystem) echo "sms" ;;
+		megadrive) echo "genesis md" ;;
+		segacd) echo "megacd" ;;
+		sega32x) echo "32x" ;;
+		saturn) echo "segasaturn" ;;
+		dreamcast) echo "dc" ;;
+		psx) echo "ps1 playstation" ;;
+		pcengine) echo "pce tg16" ;;
+		fbneo) echo "arcade mame" ;;
+		pico8) echo "pico-8" ;;
+	esac); do
+		if [ -d "/mnt/sd/roms/$cand" ]; then
+			printf '%s' "/mnt/sd/roms/$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+clean_stem() {
+	printf '%s' "$1" | awk '
+		{
+			s = $0
+			sub(/\.[pP]8\.[pP][nN][gG]$/, "", s)
+			if (match(s, /\.[A-Za-z0-9]{1,6}$/)) {
+				s = substr(s, 1, RSTART - 1)
+			}
+			gsub(/[\/\\]/, "_", s)
+			print s
+		}
+	'
+}
+
+clean_query() {
+	printf '%s' "$1" | awk '
+		{
+			s = $0
+			sub(/\.[pP]8\.[pP][nN][gG]$/, "", s)
+			if (match(s, /\.[A-Za-z0-9]{1,6}$/)) {
+				s = substr(s, 1, RSTART - 1)
+			}
+			gsub(/\([^)]*\)/, " ", s)
+			gsub(/\[[^]]*\]/, " ", s)
+			gsub(/[[:space:]]+/, " ", s)
+			sub(/^ +/, "", s)
+			sub(/ +$/, "", s)
+			sub(/ -$/, "", s)
+			print s
+		}
+	'
+}
+
+is_rom_file() {
+	nm="$1"
+	sys="$2"
+	case "$nm" in
+		.*) return 1 ;;
+	esac
+	if [ "$sys" = "pico8" ]; then
+		case "$nm" in
+			*.p8|*.P8|*.p8.png|*.P8.PNG) return 0 ;;
+			*) return 1 ;;
+		esac
+	fi
+	low="$(printf '%s' "$nm" | tr '[:upper:]' '[:lower:]')"
+	case "$low" in
+		gamelist.xml|*.xml|*.txt|*.md|*.png|*.jpg|*.jpeg|*.srm|*.sav|*.state|*.state[0-9]*|*.mp4|*.cfg|*.ini|*.pdf|*.nfo|*.db|*.lpl|*.sbi|*.sub|*.ccd)
+			return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+has_art_at() {
+	base="$1"
+	[ -s "${base}.png" ] || [ -s "${base}.jpg" ] || [ -s "${base}.jpeg" ]
+}
+
+batch_scrape_one() {
+	query="$1"
+	dest_base="$2"
+	kind="$3"
+	tmp_s="/tmp/sgdb-batch-s.$$.json"
+	tmp_i="/tmp/sgdb-batch-i.$$.json"
+	enc="$(url_encode "$query")"
+	code="$(sgdb_get_json "${API_BASE}/search/autocomplete/${enc}" "$tmp_s" || true)"
+	if [ "$code" != "200" ]; then
+		rm -f "$tmp_s"
+		return 1
+	fi
+	gid="$(parse_search_json "$tmp_s" | head -n 1 | cut -f1)"
+	rm -f "$tmp_s"
+	[ -n "$gid" ] || return 1
+	if [ "$kind" = "logos" ] || [ "$kind" = "icons" ]; then
+		qs="mimes=image/png&types=static&nsfw=false&epilepsy=false"
+	else
+		qs="mimes=image/png,image/jpeg&types=static&nsfw=false&epilepsy=false"
+	fi
+	code="$(sgdb_get_json "${API_BASE}/${kind}/game/${gid}?${qs}" "$tmp_i" || true)"
+	if [ "$code" != "200" ]; then
+		rm -f "$tmp_i"
+		return 1
+	fi
+	row="$(parse_images_json "$tmp_i" | head -n 1)"
+	rm -f "$tmp_i"
+	[ -n "$row" ] || return 1
+	mime="$(printf '%s' "$row" | cut -f5)"
+	furl="$(printf '%s' "$row" | cut -f7)"
+	[ -n "$furl" ] || return 1
+	apply_image "$furl" "$dest_base" "$mime" "1" >/dev/null 2>&1
+}
+
+cmd="${1:-status}"
+
+case "$cmd" in
+	status)
+		import_sd_key
+		if [ ! -r "$STATUS_FILE" ]; then
+			write_status "IDLE" 0 0 0 0 "Pronto"
+		else
+			# Atualiza apenas HAS_KEY / KEY_HINT mantendo demais campos
+			st_val="$(sed -n 's/^STATE=//p' "$STATUS_FILE" | head -n 1 || echo IDLE)"
+			pr_val="$(sed -n 's/^PROGRESS=//p' "$STATUS_FILE" | head -n 1 || echo 0)"
+			dn_val="$(sed -n 's/^DONE_CNT=//p' "$STATUS_FILE" | head -n 1 || echo 0)"
+			tt_val="$(sed -n 's/^TOTAL_CNT=//p' "$STATUS_FILE" | head -n 1 || echo 0)"
+			sv_val="$(sed -n 's/^SAVED_CNT=//p' "$STATUS_FILE" | head -n 1 || echo 0)"
+			ms_val="$(sed -n 's/^MSG=//p' "$STATUS_FILE" | head -n 1 || echo Pronto)"
+			write_status "${st_val:-IDLE}" "${pr_val:-0}" "${dn_val:-0}" "${tt_val:-0}" "${sv_val:-0}" "${ms_val:-Pronto}"
+		fi
+		cat "$STATUS_FILE"
+		;;
+
+	set-key)
+		save_key "${2:-}"
+		if get_key >/dev/null 2>&1; then
+			write_status "IDLE" 0 0 0 0 "API Key salva"
+		else
+			write_status "IDLE" 0 0 0 0 "API Key removida"
+		fi
+		;;
+
+	clear-cache)
+		rm -rf "$THUMBS_DIR"/* 2>/dev/null || true
+		write_status "IDLE" 0 0 0 0 "Cache de miniaturas limpo"
+		;;
+
+	parse-test-search)
+		parse_search_json "$2"
+		;;
+
+	parse-test-images)
+		parse_images_json "$2"
+		;;
+
+	search)
+		import_sd_key
+		query="${2:-}"
+		if [ -z "$query" ]; then
+			write_status "ERROR" 0 0 0 0 "Termo de busca vazio"
+			exit 1
+		fi
+		write_status "SEARCHING" 10 0 0 0 "Buscando na API SteamGridDB..."
+		printf '=== UltraOS 0.6 Scraper search (%s) ===\n' "$query" > "$LOG_FILE"
+		tmp="/tmp/sgdb-search.$$.json"
+		enc="$(url_encode "$query")"
+		code="$(sgdb_get_json "${API_BASE}/search/autocomplete/${enc}" "$tmp" || true)"
+		if [ "$code" != "200" ]; then
+			rm -f "$tmp" "$RESULTS_TSV"
+			case "$code" in
+				401|403) msg="API Key SteamGridDB inválida" ;;
+				429) msg="Limite da API atingido" ;;
+				000) msg="Sem conexão com SteamGridDB" ;;
+				*) msg="Erro HTTP $code na busca" ;;
+			esac
+			write_status "ERROR" 0 0 0 0 "$msg"
+			printf 'RESULT=ERR HTTP=%s MSG=%s\n' "$code" "$msg" >> "$LOG_FILE"
+			exit 1
+		fi
+		parse_search_json "$tmp" > "${RESULTS_TSV}.tmp"
+		rm -f "$tmp"
+		mv -f "${RESULTS_TSV}.tmp" "$RESULTS_TSV"
+		cnt="$(wc -l < "$RESULTS_TSV" | tr -d ' \t\r\n')"
+		write_status "OK" 100 "$cnt" "$cnt" 0 "$cnt resultado(s)"
+		printf 'RESULT=OK COUNT=%s\n' "$cnt" >> "$LOG_FILE"
+		;;
+
+	images)
+		import_sd_key
+		gid="${2:-}"
+		kind="${3:-grids}"
+		case "$kind" in
+			grids|logos|heroes|icons) ;;
+			*) kind="grids" ;;
+		esac
+		if [ -z "$gid" ]; then
+			write_status "ERROR" 0 0 0 0 "ID de jogo inválido"
+			exit 1
+		fi
+		write_status "LOADING" 20 0 0 0 "Carregando imagens ($kind)..."
+		tmp="/tmp/sgdb-images.$$.json"
+		if [ "$kind" = "logos" ] || [ "$kind" = "icons" ]; then
+			qs="mimes=image/png&types=static&nsfw=false&epilepsy=false"
+		else
+			qs="mimes=image/png,image/jpeg&types=static&nsfw=false&epilepsy=false"
+		fi
+		code="$(sgdb_get_json "${API_BASE}/${kind}/game/${gid}?${qs}" "$tmp" || true)"
+		if [ "$code" != "200" ]; then
+			rm -f "$tmp" "$IMAGES_TSV"
+			case "$code" in
+				401|403) msg="API Key SteamGridDB inválida" ;;
+				429) msg="Limite da API atingido" ;;
+				000) msg="Sem conexão com SteamGridDB" ;;
+				*) msg="Erro HTTP $code nas imagens" ;;
+			esac
+			write_status "ERROR" 0 0 0 0 "$msg"
+			exit 1
+		fi
+		parse_images_json "$tmp" > "${IMAGES_TSV}.tmp"
+		rm -f "$tmp"
+		mv -f "${IMAGES_TSV}.tmp" "$IMAGES_TSV"
+		cnt="$(wc -l < "$IMAGES_TSV" | tr -d ' \t\r\n')"
+		if [ "${cnt:-0}" -gt 0 ]; then
+			fetch_thumbs_range 0 8 || true
+		fi
+		write_status "OK" 100 "$cnt" "$cnt" 0 "$cnt imagem(ns)"
+		;;
+
+	fetch-thumbs)
+		fetch_thumbs_range "${2:-0}" "${3:-8}"
+		;;
+
+	apply)
+		apply_image "${2:-}" "${3:-}" "${4:-}"
+		;;
+
+	batch)
+		import_sd_key
+		plats_csv="${2:-}"
+		overwrite="${3:-0}"
+		kind="${4:-grids}"
+		case "$kind" in
+			grids|logos|heroes|icons) ;;
+			*) kind="grids" ;;
+		esac
+		if ! get_key >/dev/null 2>&1; then
+			write_status "ERROR" 0 0 0 0 "Configure a API Key primeiro"
+			exit 1
+		fi
+		if [ -z "$plats_csv" ]; then
+			write_status "ERROR" 0 0 0 0 "Nenhuma plataforma selecionada"
+			exit 1
+		fi
+		trap 'rm -f /tmp/sgdb-batch-*.$$.json /tmp/sgdb-queue.$$; write_status "IDLE" 0 "${done_c:-0}" "${total_c:-0}" "${saved_c:-0}" "Cancelado"; exit 143' INT TERM
+
+		queue="/tmp/sgdb-queue.$$"
+		: > "$queue"
+		old_ifs="$IFS"
+		IFS=','
+		for sys in $plats_csv; do
+			[ -n "$sys" ] || continue
+			qsys="$(platform_query_name "$sys")"
+			sys_base="/mnt/sd/ultraos/media/systems/${sys}"
+			if [ "$overwrite" = "1" ] || ! has_art_at "$sys_base"; then
+				printf '%s\t%s\n' "$qsys" "$sys_base" >> "$queue"
+			fi
+			rdir="$(resolve_rom_dir "$sys" || true)"
+			[ -n "$rdir" ] || continue
+			for f in "$rdir"/*; do
+				[ -f "$f" ] || continue
+				bn="$(basename "$f")"
+				is_rom_file "$bn" "$sys" || continue
+				st="$(clean_stem "$bn")"
+				[ -n "$st" ] || continue
+				rom_base="/mnt/sd/ultraos/media/roms/${sys}/${st}"
+				if [ "$overwrite" = "1" ] || ! has_art_at "$rom_base"; then
+					qn="$(clean_query "$bn")"
+					[ -n "$qn" ] || qn="$st"
+					printf '%s\t%s\n' "$qn" "$rom_base" >> "$queue"
+				fi
+			done
+		done
+		IFS="$old_ifs"
+
+		total_c="$(wc -l < "$queue" | tr -d ' \t\r\n')"
+		done_c=0
+		saved_c=0
+		if [ "${total_c:-0}" -eq 0 ]; then
+			rm -f "$queue"
+			write_status "OK" 100 0 0 0 "Todas as artes já existem"
+			exit 0
+		fi
+		write_status "BATCH" 0 0 "$total_c" 0 "Iniciando lote ($total_c itens)..."
+		while IFS='	' read -r qname dbase; do
+			if batch_scrape_one "$qname" "$dbase" "$kind"; then
+				saved_c=$((saved_c + 1))
+			fi
+			done_c=$((done_c + 1))
+			pct=$((done_c * 100 / total_c))
+			write_status "BATCH" "$pct" "$done_c" "$total_c" "$saved_c" "$qname"
+		done < "$queue"
+		rm -f "$queue"
+		write_status "OK" 100 "$done_c" "$total_c" "$saved_c" "Concluído: $saved_c/$total_c arte(s)"
+		;;
+
+	*)
+		exit 2
+		;;
+esac

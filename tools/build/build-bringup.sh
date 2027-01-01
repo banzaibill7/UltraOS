@@ -1,5 +1,5 @@
 #!/bin/sh
-# UltraOS 0.5.2 - Empacotador do Modo 1 (100% microSD)
+# UltraOS 0.6 - Empacotador do Modo 1 (100% microSD)
 #
 # Gera:
 #   out/sd-p1/boot.scr
@@ -78,13 +78,14 @@ python3 "$REPO_ROOT/tools/build/gen-font-header.py" "$OUT/ultraos_font.h"
 echo "[*] Gerando sprites anodizados out/ultraos_ui_assets.{h,bin}..."
 python3 "$REPO_ROOT/tools/build/gen-ui-assets.py" "$OUT/ultraos_ui_assets.h" "$OUT/ultraos_ui_assets.bin"
 
-# 3. ultraos-xmb (binario estatico aarch64 com ALSA + SFX PS5 + decodificador Hi-Fi + sprites anodizados)
-echo "[*] Compilando src/ui/ultraos-xmb.c + ultraos_audio.c + ultraos_music_dec.c + ultraos_ui_blob.S (static aarch64)..."
+# 3. ultraos-xmb (binario estatico aarch64 com ALSA + SFX PS5 + decodificador Hi-Fi + imagens + sprites anodizados)
+echo "[*] Compilando src/ui/ultraos-xmb.c + ultraos_audio.c + ultraos_music_dec.c + ultraos_img.c + ultraos_ui_blob.S (static aarch64)..."
 "$CC_ARM64" -O2 -Wall -Wextra -Werror -static \
 	-I"$OUT" -I"$REPO_ROOT/src/libs" -I"$REPO_ROOT/src/third_party" -Wa,-I"$OUT" \
 	"$REPO_ROOT/src/ui/ultraos-xmb.c" \
 	"$REPO_ROOT/src/libs/ultraos_audio.c" \
 	"$REPO_ROOT/src/libs/ultraos_music_dec.c" \
+	"$REPO_ROOT/src/libs/ultraos_img.c" \
 	"$REPO_ROOT/src/ui/ultraos_ui_blob.S" \
 	-o "$OUT/ultraos-xmb" -pthread -lm
 
@@ -171,6 +172,8 @@ cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-ra" "$ROOTFS_ROOT/usr/bin/ultraos-
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-ra"
 cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-music" "$ROOTFS_ROOT/usr/bin/ultraos-music"
 chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-music"
+cp "$REPO_ROOT/rootfs/overlay/usr/bin/ultraos-scraper" "$ROOTFS_ROOT/usr/bin/ultraos-scraper"
+chmod 755 "$ROOTFS_ROOT/usr/bin/ultraos-scraper"
 
 mksquashfs "$ROOTFS_ROOT" "$SD_P1/ultraos/rootfs.squashfs" \
 	-comp xz -b 131072 -all-root -noappend -no-progress

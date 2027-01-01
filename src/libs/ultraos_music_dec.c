@@ -1,5 +1,5 @@
 /*
- * UltraOS 0.5.2 - Decodificador nativo Hi-Fi (FLAC / MP3 / WAV / OGG Vorbis)
+ * UltraOS 0.6 - Decodificador nativo Hi-Fi (FLAC / MP3 / WAV / OGG Vorbis)
  *
  * Encapsula dr_flac, dr_mp3, dr_wav e stb_vorbis (MIT-0 / Public Domain)
  * com API unificada de streaming em 48 kHz estereo s16le para o DAC ES9018K2M.

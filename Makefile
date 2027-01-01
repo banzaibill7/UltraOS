@@ -14,7 +14,7 @@ help:
 	@echo "  make gen-font           Gera out/ultraos_font.h (atlas anti-aliased PT-BR)"
 	@echo "  make gen-ui-assets      Gera out/ultraos_ui_assets.{h,bin} (placas e ícones 3D)"
 	@echo "  make test-bringup-host  Compila ultraos-bringup (a0.1) e gera preview PPM"
-	@echo "  make test-xmb-host      Compila ultraos-xmb (0.5.2) e gera previews PPM"
+	@echo "  make test-xmb-host      Compila ultraos-xmb (0.6) e gera previews PPM"
 	@echo "  make build-bringup      Empacota out/sd-p1/ (aarch64 estático + initrd + squashfs)"
 	@echo "  make package-bringup    Gera out/ultraos-$(VERSION)-sd-p1.zip pronto para o microSD"
 	@echo "  make clean              Remove o diretório de saída out/"
@@ -32,7 +32,7 @@ check-env:
 
 lint-scripts:
 	@echo "Validando sintaxe POSIX dos scripts shell..."
-	@for f in $$(find tools -type f -name '*.sh' | sort) boot/initrd/init rootfs/overlay/etc/init.d/rcS rootfs/overlay/etc/init.d/rcK rootfs/overlay/usr/bin/ultraos-launch rootfs/overlay/usr/bin/ultraos-wifi rootfs/overlay/usr/bin/ultraos-udhcpc.script rootfs/overlay/usr/bin/ultraos-ota rootfs/overlay/usr/bin/ultraos-ra rootfs/overlay/usr/bin/ultraos-music; do \
+	@for f in $$(find tools -type f -name '*.sh' | sort) boot/initrd/init rootfs/overlay/etc/init.d/rcS rootfs/overlay/etc/init.d/rcK rootfs/overlay/usr/bin/ultraos-launch rootfs/overlay/usr/bin/ultraos-wifi rootfs/overlay/usr/bin/ultraos-udhcpc.script rootfs/overlay/usr/bin/ultraos-ota rootfs/overlay/usr/bin/ultraos-ra rootfs/overlay/usr/bin/ultraos-music rootfs/overlay/usr/bin/ultraos-scraper; do \
 		if [ -f "$$f" ]; then \
 			printf "  [sh -n] %s ... " "$$f"; \
 			sh -n "$$f" && echo "OK"; \
@@ -58,7 +58,7 @@ test-bringup-host:
 	@./out/ultraos-bringup-host --test-render out/bringup-preview.ppm
 
 test-xmb-host: gen-font gen-ui-assets
-	@gcc -O2 -Wall -Wextra -Werror -Iout -Isrc/libs -Isrc/third_party -Wa,-Iout src/ui/ultraos-xmb.c src/libs/ultraos_audio.c src/libs/ultraos_music_dec.c src/ui/ultraos_ui_blob.S -o out/ultraos-xmb-host -pthread -lm
+	@gcc -O2 -Wall -Wextra -Werror -Iout -Isrc/libs -Isrc/third_party -Wa,-Iout src/ui/ultraos-xmb.c src/libs/ultraos_audio.c src/libs/ultraos_music_dec.c src/libs/ultraos_img.c src/ui/ultraos_ui_blob.S -o out/ultraos-xmb-host -pthread -lm
 	@./out/ultraos-xmb-host --test-render out/xmb-preview.ppm
 	@./out/ultraos-xmb-host --test-render-sys out/xmb-sys-preview.ppm
 

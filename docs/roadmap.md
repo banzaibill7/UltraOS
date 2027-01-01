@@ -82,7 +82,7 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
 
 ---
 
-## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell `0.2`, Emulação `0.3`, Wi-Fi/OTA `0.4.1`, GB/GBC `0.4.2`, GBA/SNES/MD `0.4.3`, Visual `0.4.4`, Energia/XMB `0.4.5`, Player Hi-Fi/RA/Shaders `0.5` e `0.5.1` validados; `0.5.2` pronto localmente)*
+## Fase 5 — Interface XMB, SFX PS5 e Aplicativos (v1.0) *(Shell `0.2`, Emulação `0.3`, Wi-Fi/OTA `0.4.1`, GB/GBC `0.4.2`, GBA/SNES/MD `0.4.3`, Visual `0.4.4`, Energia/XMB `0.4.5`, Player Hi-Fi/RA/Shaders `0.5`, `0.5.1` e `0.5.2` validados; `0.6` pronto localmente)*
 
 **Objetivo:** entregar a experiência completa do **UltraOS v1.0** em **1600×1440 (10:9)**, 100% navegável por botões físicos (sem touchscreen).
 
@@ -101,10 +101,14 @@ Plano incremental de desenvolvimento para o **GKD 350H Ultra (Rockchip RK3576S)*
     - Rolagem de **7 em 7 itens** com **`L2` / `R2`** em todas as listas e menus (XMB, ROMs, Música, Wi-Fi, OTA e Menu Rápido; no Player Hi-Fi busca ±30 s);
     - Correção de `scan_folder()` (`mode == 3`) para detectar e exibir pastas e subpastas dentro de `/music/` (incluindo `Music`/`MUSIC`), mais formatos de áudio e fallback `mpv` em `ultraos-music`;
     - Nova ordenação das 20 plataformas por **Empresa → Portáteis → Mesa** (`Nintendo`, `Sega`, `Sony`, `NEC`, `SNK`, `Arcade (FBNeo)`, `PICO-8`).
-  - 🟡 **Decodificador Hi-Fi nativo e ícones geométricos do player (`0.5.2`):**
+  - ✅ **Decodificador Hi-Fi nativo e ícones geométricos do player (`0.5.2`):**
     - Decodificadores pure-C embarcados (`dr_flac`, `dr_mp3`, `dr_wav`, `stb_vorbis` em `src/libs/ultraos_music_dec.{c,h}`), eliminando a dependência de `ffmpeg`/`mpv` CLI inexistentes no `/stock` para **FLAC, MP3, WAV e OGG Vorbis** com reamostragem linear contínua para 48 kHz estéreo e seek instantâneo in-place;
-    - Correção do bug de EOF em `mp_decode_helper()` (não avança mais de faixa em falha `exit 127` / 0 bytes) e aviso visível `"Formato não suportado"` na pílula OLED do player, além de sleep proporcional ao mutar (`vol_pct == 0`);
-    - Ícones geométricos anti-aliased (`fill_triangle_aa()` 4×4) para **Play**, **Pause**, **Prev (`|<`)** e **Next (`>|`)** com sombra de profundidade no dial CNC, além do glifo `▶` adicionado ao atlas de fonte.
+    - Correção do bug de EOF em `mp_decode_helper()` e aviso visível `"Formato não suportado"` na pílula OLED do player;
+    - Ícones geométricos anti-aliased (`fill_triangle_aa()` 4×4) para **Play**, **Pause**, **Prev (`|<`)** e **Next (`>|`)** com sombra de profundidade no dial CNC — **validado em hardware real**.
+  - 🟡 **Scraper SteamGridDB (`0.6`):**
+    - Helper POSIX `ultraos-scraper` com API Key segura via `curl -K -` (nunca exposta em log/argv), URL-encoder e parser JSON em `awk` puro, importação opcional `/mnt/sd/steamgriddb-key.txt` e cache de miniaturas em `/tmp/ultraos-sgdb-thumbs/`;
+    - Biblioteca `src/libs/ultraos_img.{c,h}` (`stb_image.h`) com decodificação PNG/JPG/BMP, downscale area-box/bilinear e cache LRU de 48 slots em RAM, exibindo artes diretamente no `draw_showcase_art()`;
+    - Tela **Sistema → Scraper (SteamGridDB)**, **Seletor de plataformas** para busca em lote, **Menu de contexto (`[X]`)** sobre consoles e jogos com opção **Scrape**, **Lista de resultados** (`[Y]` editar busca) e **Galeria 4×2** de imagens (`GRIDS`/`LOGOS`/`HEROES`/`ICONS` via `L1`/`R1`).
   - **Ports** (PortMaster + camada `armhf` 32-bit) *(próxima fase)*.
   - *(Planejado após estabilização)* Migração gradual para userland/cores **Buildroot standalone (Método 2)**.
 - **Critério de conclusão:** uso diário completo a partir do cartão microSD comum sem depender de SSH.

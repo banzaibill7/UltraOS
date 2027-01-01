@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Gera assets anodizados 2x supersampled (RGBA little-endian 0xAARRGGBB)
-para o shell UltraOS 0.5.2 usando apenas Python stdlib + Pillow.
+para o shell UltraOS 0.6 usando apenas Python stdlib + Pillow.
 
 Uso:
   python3 tools/build/gen-ui-assets.py out/ultraos_ui_assets.h out/ultraos_ui_assets.bin

@@ -1,9 +1,10 @@
 /*
- * UltraOS 0.5.2 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
+ * UltraOS 0.6 - Shell XMB Tactile Anodized Hi-Fi (GKD 350H Ultra / RK3576S)
  *
  * Interface nativa leve (libc + pthread + libm + asound.h via ultraos_audio.c):
  *   - 5 categorias XMB limpas: JOGOS (inclui PICO-8), PORTS, MUSICA, CONQUISTAS, SISTEMA
  *   - Placas anodizadas escovadas 2x supersampled, cantoneiras aparafusadas, icones 3D
+ *   - Scraper SteamGridDB API v2 (menu contexto X, lista de resultados, galeria 4x2 e lote)
  *   - Player Hi-Fi nativo (pastas em /music/, FLAC/MP3/WAV/OGG pure-C + fallback helper)
  *   - Tela de login e perfil RetroAchievements (token oficial, zero senha em disco)
  *   - Emulacao jogavel hibrida RO sobre /stock (20 plataformas v1.0, cores 32/64-bit + fallback)
@@ -14,10 +15,11 @@
  */
 
 #define _DEFAULT_SOURCE
-#define ULTRAOS_VER "0.5.2"
+#define ULTRAOS_VER "0.6"
 
 #include "ultraos_audio.h"
 #include "ultraos_font.h"
+#include "ultraos_img.h"
 #include "ultraos_music_dec.h"
 #include "ultraos_ui_assets.h"
 
@@ -92,7 +94,12 @@ enum {
     VIEW_WIFI,
     VIEW_OTA,
     VIEW_OSK,
-    VIEW_MUSIC_PLAYER
+    VIEW_MUSIC_PLAYER,
+    VIEW_CONTEXT,
+    VIEW_SCRAPER,
+    VIEW_SCRAPER_PLATS,
+    VIEW_SCRAPER_RESULTS,
+    VIEW_SCRAPER_IMAGES
 };
 
 enum {
@@ -100,7 +107,9 @@ enum {
     OSK_WIFI_SSID,
     OSK_OTA_TOKEN,
     OSK_RA_USER,
-    OSK_RA_PASS
+    OSK_RA_PASS,
+    OSK_SGDB_KEY,
+    OSK_SCRAPER_QUERY
 };
 
 enum {
@@ -114,8 +123,33 @@ enum {
     BG_OTA_ROLLBACK,
     BG_RA_LOGIN,
     BG_RA_PROFILE,
-    BG_RA_LOGOUT
+    BG_RA_LOGOUT,
+    BG_SCRAPER_SEARCH,
+    BG_SCRAPER_IMAGES,
+    BG_SCRAPER_THUMBS,
+    BG_SCRAPER_APPLY,
+    BG_SCRAPER_BATCH
 };
+
+#define MAX_SGDB_RESULTS 48
+#define MAX_SGDB_IMAGES  48
+
+typedef struct {
+    int id;
+    int verified;
+    char year[8];
+    char name[96];
+} sgdb_res_t;
+
+typedef struct {
+    int id;
+    int w;
+    int h;
+    char style[32];
+    char mime[24];
+    char thumb_url[256];
+    char full_url[256];
+} sgdb_img_t;
 
 #define MAX_WIFI_APS 64
 typedef struct {
@@ -218,6 +252,9 @@ typedef struct {
     int wave_mode;      /* 0=Desligado, 1=Suave, 2=Medio, 3=Intenso */
     int perf_mode;      /* 0=Equilibrado, 1=Economia, 2=Performance */
     int ra_mode;        /* 0=Softcore, 1=Hardcore */
+    uint32_t scraper_plat_mask; /* bitmask das 20 plataformas habilitadas no scraper em lote */
+    int scraper_overwrite;      /* 0=Somente sem arte, 1=Sobrescrever existentes */
+    int scraper_kind;           /* 0=grids, 1=logos, 2=heroes, 3=icons */
 } config_t;
 
 typedef struct {
@@ -348,6 +385,46 @@ typedef struct {
     char ra_score[24];
     char ra_soft_score[24];
     char ra_msg[96];
+
+    /* Menu de contexto (botao X em console ou jogo) */
+    int ctx_return_view;
+    int ctx_is_rom;
+    int ctx_plat_idx;
+    int ctx_rom_idx;
+    int ctx_sel;
+
+    /* Scraper SteamGridDB */
+    int scraper_has_key;
+    char scraper_key_hint[24];
+    char scraper_state[24];
+    char scraper_msg[96];
+    int scraper_progress;
+    int scraper_done;
+    int scraper_total;
+    int scraper_saved;
+    int scraper_sel;
+    int scraper_plats_sel;
+    int scraper_plats_scroll;
+
+    int sgdb_return_view;
+    int sgdb_is_rom;
+    int sgdb_plat_idx;
+    char sgdb_rom_name[MAX_NAME];
+    char sgdb_dest_base[320];
+    char sgdb_query[128];
+    sgdb_res_t sgdb_res[MAX_SGDB_RESULTS];
+    int sgdb_res_count;
+    int sgdb_res_sel;
+    int sgdb_res_scroll;
+
+    int sgdb_img_game_id;
+    char sgdb_img_game_name[96];
+    int sgdb_img_kind; /* 0=grids, 1=logos, 2=heroes, 3=icons */
+    sgdb_img_t sgdb_imgs[MAX_SGDB_IMAGES];
+    int sgdb_img_count;
+    int sgdb_img_sel;
+    int sgdb_img_row_scroll;
+    int sgdb_thumbs_last_page;
 
     /* Worker assincrono */
     pid_t bg_pid;
@@ -1077,6 +1154,9 @@ static void load_config(app_t *st) {
     st->cfg.wave_mode = 2;
     st->cfg.perf_mode = 0;
     st->cfg.ra_mode = 0;
+    st->cfg.scraper_plat_mask = (1u << PLATFORM_COUNT) - 1u;
+    st->cfg.scraper_overwrite = 0;
+    st->cfg.scraper_kind = 0;
     for (int i = 0; i < PLATFORM_COUNT; i++) g_platforms[i].active_core = 0;
 
     if (st->offline_mock) return;
@@ -1095,7 +1175,13 @@ static void load_config(app_t *st) {
         else if (strcmp(line, "wave_mode") == 0) st->cfg.wave_mode = v;
         else if (strcmp(line, "perf_mode") == 0) st->cfg.perf_mode = v;
         else if (strcmp(line, "ra_mode") == 0) st->cfg.ra_mode = v;
-        else if (strncmp(line, "core_", 5) == 0) {
+        else if (strcmp(line, "scraper_plat_mask") == 0) {
+            st->cfg.scraper_plat_mask = (uint32_t)strtoul(eq + 1, NULL, 0);
+        } else if (strcmp(line, "scraper_overwrite") == 0) {
+            st->cfg.scraper_overwrite = v ? 1 : 0;
+        } else if (strcmp(line, "scraper_kind") == 0) {
+            st->cfg.scraper_kind = v;
+        } else if (strncmp(line, "core_", 5) == 0) {
             const char *sys = line + 5;
             for (int i = 0; i < PLATFORM_COUNT; i++) {
                 if (strcmp(sys, g_platforms[i].dir) == 0) {
@@ -1115,6 +1201,8 @@ static void load_config(app_t *st) {
     if (st->cfg.wave_mode < 0 || st->cfg.wave_mode > 3) st->cfg.wave_mode = 2;
     if (st->cfg.perf_mode < 0 || st->cfg.perf_mode > 2) st->cfg.perf_mode = 0;
     if (st->cfg.ra_mode < 0 || st->cfg.ra_mode > 1) st->cfg.ra_mode = 0;
+    st->cfg.scraper_plat_mask &= ((1u << PLATFORM_COUNT) - 1u);
+    if (st->cfg.scraper_kind < 0 || st->cfg.scraper_kind > 3) st->cfg.scraper_kind = 0;
 }
 
 static void save_config(app_t *st) {
@@ -1122,13 +1210,17 @@ static void save_config(app_t *st) {
     const char *tmp = "/data/ultraos.cfg.tmp";
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
-    char buf[1024];
+    char buf[1280];
     int off = snprintf(buf, sizeof(buf),
                        "brightness_pct=%d\nvolume_pct=%d\nsfx_mode=%d\n"
-                       "wave_mode=%d\nperf_mode=%d\nra_mode=%d\n",
+                       "wave_mode=%d\nperf_mode=%d\nra_mode=%d\n"
+                       "scraper_plat_mask=0x%X\nscraper_overwrite=%d\nscraper_kind=%d\n",
                        st->cfg.brightness_pct, st->cfg.volume_pct,
                        st->cfg.sfx_mode, st->cfg.wave_mode,
-                       st->cfg.perf_mode, st->cfg.ra_mode);
+                       st->cfg.perf_mode, st->cfg.ra_mode,
+                       (unsigned int)st->cfg.scraper_plat_mask,
+                       st->cfg.scraper_overwrite ? 1 : 0,
+                       st->cfg.scraper_kind);
     if (off < 0) off = 0;
     for (int i = 0; i < PLATFORM_COUNT && (size_t)off + 32 < sizeof(buf); i++) {
         if (g_platforms[i].core_alt) {
@@ -2272,7 +2364,149 @@ static void save_ota_token(app_t *st, const char *tok) {
     }
 }
 
-static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, const char *a2, const char *a3) {
+static const char *scraper_kind_api(int k) {
+    switch (k) {
+    case 1: return "logos";
+    case 2: return "heroes";
+    case 3: return "icons";
+    default: return "grids";
+    }
+}
+
+static const char *scraper_kind_label(int k) {
+    switch (k) {
+    case 1: return "LOGOS";
+    case 2: return "HEROES";
+    case 3: return "ICONS";
+    default: return "GRIDS";
+    }
+}
+
+static int scraper_selected_plat_count(const app_t *st) {
+    int c = 0;
+    for (int i = 0; i < PLATFORM_COUNT; i++) {
+        if (st->cfg.scraper_plat_mask & (1u << i)) c++;
+    }
+    return c;
+}
+
+static void scraper_build_plats_csv(const app_t *st, char *buf, size_t sz) {
+    if (!buf || sz == 0) return;
+    buf[0] = '\0';
+    size_t off = 0;
+    for (int i = 0; i < PLATFORM_COUNT; i++) {
+        if (!(st->cfg.scraper_plat_mask & (1u << i))) continue;
+        int w = snprintf(buf + off, sz - off, "%s%s", off ? "," : "", g_platforms[i].dir);
+        if (w <= 0 || (size_t)w >= sz - off) break;
+        off += (size_t)w;
+    }
+}
+
+static void refresh_scraper_status(app_t *st) {
+    if (st->offline_mock) return;
+    FILE *fp = fopen("/run/ultraos-scraper.status", "r");
+    if (!fp) {
+        FILE *cf = fopen("/data/ultraos-scraper.cfg", "r");
+        st->scraper_has_key = 0;
+        st->scraper_key_hint[0] = '\0';
+        if (cf) {
+            char line[256];
+            while (fgets(line, sizeof(line), cf)) {
+                trim_crlf(line);
+                if (strncmp(line, "SGDB_API_KEY=", 13) == 0 && line[13]) {
+                    size_t kl = strlen(line + 13);
+                    st->scraper_has_key = 1;
+                    if (kl > 6) snprintf(st->scraper_key_hint, sizeof(st->scraper_key_hint), "****%s", line + 13 + kl - 4);
+                    else copy_str(st->scraper_key_hint, sizeof(st->scraper_key_hint), "****");
+                }
+            }
+            fclose(cf);
+        }
+        copy_str(st->scraper_state, sizeof(st->scraper_state), "IDLE");
+        copy_str(st->scraper_msg, sizeof(st->scraper_msg), st->scraper_has_key ? "Pronto" : "Configure a API Key");
+        st->scraper_progress = 0;
+        return;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        trim_crlf(line);
+        if (strncmp(line, "STATE=", 6) == 0) copy_str(st->scraper_state, sizeof(st->scraper_state), line + 6);
+        else if (strncmp(line, "HAS_KEY=", 8) == 0) st->scraper_has_key = atoi(line + 8) ? 1 : 0;
+        else if (strncmp(line, "KEY_HINT=", 9) == 0) copy_str(st->scraper_key_hint, sizeof(st->scraper_key_hint), line + 9);
+        else if (strncmp(line, "PROGRESS=", 9) == 0) st->scraper_progress = atoi(line + 9);
+        else if (strncmp(line, "DONE_CNT=", 9) == 0) st->scraper_done = atoi(line + 9);
+        else if (strncmp(line, "TOTAL_CNT=", 10) == 0) st->scraper_total = atoi(line + 10);
+        else if (strncmp(line, "SAVED_CNT=", 10) == 0) st->scraper_saved = atoi(line + 10);
+        else if (strncmp(line, "MSG=", 4) == 0) copy_str(st->scraper_msg, sizeof(st->scraper_msg), line + 4);
+    }
+    fclose(fp);
+}
+
+static void refresh_scraper_results(app_t *st) {
+    if (st->offline_mock) return;
+    st->sgdb_res_count = 0;
+    st->sgdb_res_sel = 0;
+    st->sgdb_res_scroll = 0;
+    FILE *fp = fopen("/run/ultraos-scraper-results.tsv", "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp) && st->sgdb_res_count < MAX_SGDB_RESULTS) {
+        trim_crlf(line);
+        char *c1 = strchr(line, '\t');
+        if (!c1) continue;
+        *c1++ = '\0';
+        char *c2 = strchr(c1, '\t');
+        if (!c2) continue;
+        *c2++ = '\0';
+        char *c3 = strchr(c2, '\t');
+        if (c3) *c3++ = '\0';
+        sgdb_res_t *r = &st->sgdb_res[st->sgdb_res_count++];
+        memset(r, 0, sizeof(*r));
+        r->id = atoi(line);
+        copy_str(r->name, sizeof(r->name), c1);
+        copy_str(r->year, sizeof(r->year), c2);
+        r->verified = (c3 && atoi(c3)) ? 1 : 0;
+    }
+    fclose(fp);
+}
+
+static void refresh_scraper_images(app_t *st) {
+    if (st->offline_mock) return;
+    st->sgdb_img_count = 0;
+    st->sgdb_img_sel = 0;
+    st->sgdb_img_row_scroll = 0;
+    st->sgdb_thumbs_last_page = 0;
+    FILE *fp = fopen("/run/ultraos-scraper-images.tsv", "r");
+    if (!fp) return;
+    char line[768];
+    while (fgets(line, sizeof(line), fp) && st->sgdb_img_count < MAX_SGDB_IMAGES) {
+        trim_crlf(line);
+        char *p[7];
+        int np = 0;
+        char *cur = line;
+        p[np++] = cur;
+        while (np < 7) {
+            char *tab = strchr(cur, '\t');
+            if (!tab) break;
+            *tab = '\0';
+            cur = tab + 1;
+            p[np++] = cur;
+        }
+        if (np < 7) continue;
+        sgdb_img_t *im = &st->sgdb_imgs[st->sgdb_img_count++];
+        memset(im, 0, sizeof(*im));
+        im->id = atoi(p[0]);
+        im->w = atoi(p[1]);
+        im->h = atoi(p[2]);
+        copy_str(im->style, sizeof(im->style), p[3]);
+        copy_str(im->mime, sizeof(im->mime), p[4]);
+        copy_str(im->thumb_url, sizeof(im->thumb_url), p[5]);
+        copy_str(im->full_url, sizeof(im->full_url), p[6]);
+    }
+    fclose(fp);
+}
+
+static int start_bg_task4(app_t *st, int kind, const char *bin, const char *a1, const char *a2, const char *a3, const char *a4) {
     if (st->offline_mock) return 0;
     if (st->bg_pid > 0) {
         show_toast(st, "Aguarde a tarefa atual terminar...", 1.6);
@@ -2293,6 +2527,7 @@ static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, c
             (char *)a1,
             (char *)a2,
             (char *)a3,
+            (char *)a4,
             NULL
         };
         execv(bin, argv);
@@ -2306,6 +2541,93 @@ static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, c
     st->bg_pid = pid;
     st->bg_kind = kind;
     return 0;
+}
+
+static int start_bg_task(app_t *st, int kind, const char *bin, const char *a1, const char *a2, const char *a3) {
+    return start_bg_task4(st, kind, bin, a1, a2, a3, NULL);
+}
+
+static void scraper_begin_search(app_t *st, const char *query) {
+    if (!query || !query[0]) {
+        show_toast(st, "Termo de busca vazio", 1.8);
+        return;
+    }
+    copy_str(st->sgdb_query, sizeof(st->sgdb_query), query);
+    st->sgdb_res_count = 0;
+    st->sgdb_res_sel = 0;
+    st->sgdb_res_scroll = 0;
+    st->view = VIEW_SCRAPER_RESULTS;
+    copy_str(st->scraper_state, sizeof(st->scraper_state), "SEARCHING");
+    copy_str(st->scraper_msg, sizeof(st->scraper_msg), "Buscando no SteamGridDB...");
+    start_bg_task(st, BG_SCRAPER_SEARCH, "/usr/bin/ultraos-scraper", "search", st->sgdb_query, NULL);
+}
+
+static void scraper_begin_images(app_t *st, int game_id, const char *game_name, int kind) {
+    if (game_id <= 0) return;
+    st->sgdb_img_game_id = game_id;
+    copy_str(st->sgdb_img_game_name, sizeof(st->sgdb_img_game_name), game_name ? game_name : "");
+    st->sgdb_img_kind = (kind >= 0 && kind <= 3) ? kind : 0;
+    st->sgdb_img_count = 0;
+    st->sgdb_img_sel = 0;
+    st->sgdb_img_row_scroll = 0;
+    st->sgdb_thumbs_last_page = -1;
+    st->view = VIEW_SCRAPER_IMAGES;
+    char idbuf[24];
+    snprintf(idbuf, sizeof(idbuf), "%d", game_id);
+    copy_str(st->scraper_state, sizeof(st->scraper_state), "LOADING");
+    copy_str(st->scraper_msg, sizeof(st->scraper_msg), "Baixando lista de imagens...");
+    start_bg_task(st, BG_SCRAPER_IMAGES, "/usr/bin/ultraos-scraper", "images", idbuf,
+                  scraper_kind_api(st->sgdb_img_kind));
+}
+
+static void scraper_maybe_fetch_thumbs(app_t *st) {
+    if (st->offline_mock || st->bg_pid > 0 || st->sgdb_img_count <= 0) return;
+    int page = st->sgdb_img_row_scroll / 2;
+    if (page == st->sgdb_thumbs_last_page) return;
+    int start = page * 8;
+    int missing = 0;
+    for (int i = start; i < start + 8 && i < st->sgdb_img_count; i++) {
+        char p[96];
+        snprintf(p, sizeof(p), "/tmp/ultraos-sgdb-thumbs/%d.img", st->sgdb_imgs[i].id);
+        if (access(p, R_OK) != 0) { missing = 1; break; }
+    }
+    st->sgdb_thumbs_last_page = page;
+    if (missing) {
+        char sbuf[16];
+        snprintf(sbuf, sizeof(sbuf), "%d", start);
+        start_bg_task(st, BG_SCRAPER_THUMBS, "/usr/bin/ultraos-scraper", "fetch-thumbs", sbuf, "8");
+    }
+}
+
+static void open_context_menu(app_t *st, int is_rom, int plat_idx, int rom_idx) {
+    st->ctx_return_view = st->view;
+    st->ctx_is_rom = is_rom;
+    st->ctx_plat_idx = plat_idx;
+    st->ctx_rom_idx = rom_idx;
+    st->ctx_sel = 0;
+    st->view = VIEW_CONTEXT;
+    ultraos_audio_play(SFX_PULSE);
+}
+
+static void scraper_prepare_target(app_t *st, int is_rom, int plat_idx, int rom_idx, int ret_view) {
+    const platform_t *p = &g_platforms[plat_idx];
+    st->sgdb_return_view = ret_view;
+    st->sgdb_is_rom = is_rom;
+    st->sgdb_plat_idx = plat_idx;
+    if (is_rom && rom_idx >= 0 && rom_idx < st->rom_count) {
+        const file_item_t *it = &st->rom_files[rom_idx];
+        copy_str(st->sgdb_rom_name, sizeof(st->sgdb_rom_name), it->name);
+        char stem[192];
+        ultraos_art_rom_stem(it->name, stem, sizeof(stem));
+        snprintf(st->sgdb_dest_base, sizeof(st->sgdb_dest_base),
+                 "/mnt/sd/ultraos/media/roms/%s/%s", p->dir, stem);
+        copy_str(st->sgdb_query, sizeof(st->sgdb_query), it->display[0] ? it->display : stem);
+    } else {
+        st->sgdb_rom_name[0] = '\0';
+        snprintf(st->sgdb_dest_base, sizeof(st->sgdb_dest_base),
+                 "/mnt/sd/ultraos/media/systems/%s", p->dir);
+        copy_str(st->sgdb_query, sizeof(st->sgdb_query), p->name);
+    }
 }
 
 static void poll_bg_task(app_t *st) {
@@ -2355,6 +2677,48 @@ static void poll_bg_task(app_t *st) {
         if (kind == BG_RA_LOGIN) st->ra_pending_pass[0] = '\0';
         ultraos_audio_play(ok ? SFX_CHIME : SFX_BACK);
         show_toast(st, st->ra_msg[0] ? st->ra_msg : (ok ? "RetroAchievements atualizado" : "Falha no login RA"), 2.8);
+    } else if (kind == BG_SCRAPER_SEARCH) {
+        refresh_scraper_status(st);
+        if (ok) {
+            refresh_scraper_results(st);
+            ultraos_audio_play(SFX_CHIME);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "%d resultado(s) encontrado(s)", st->sgdb_res_count);
+            show_toast(st, msg, 2.0);
+        } else {
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, st->scraper_msg[0] ? st->scraper_msg : "Erro na busca SteamGridDB", 2.8);
+        }
+    } else if (kind == BG_SCRAPER_IMAGES) {
+        refresh_scraper_status(st);
+        if (ok) {
+            refresh_scraper_images(st);
+            ultraos_audio_play(SFX_CHIME);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "%d imagem(ns) disponível(is)", st->sgdb_img_count);
+            show_toast(st, msg, 2.0);
+        } else {
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, st->scraper_msg[0] ? st->scraper_msg : "Erro ao carregar imagens", 2.8);
+        }
+    } else if (kind == BG_SCRAPER_THUMBS) {
+        /* Miniaturas carregam silenciosamente pelo cache LRU ao renderizar */
+    } else if (kind == BG_SCRAPER_APPLY) {
+        refresh_scraper_status(st);
+        if (ok) {
+            ultraos_img_cache_clear();
+            ultraos_audio_play(SFX_CHIME);
+            show_toast(st, "Arte aplicada com sucesso!", 2.2);
+            st->view = st->sgdb_return_view;
+        } else {
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, st->scraper_msg[0] ? st->scraper_msg : "Falha ao baixar imagem", 2.6);
+        }
+    } else if (kind == BG_SCRAPER_BATCH) {
+        refresh_scraper_status(st);
+        ultraos_img_cache_clear();
+        ultraos_audio_play(ok ? SFX_CHIME : SFX_BACK);
+        show_toast(st, st->scraper_msg[0] ? st->scraper_msg : (ok ? "Scraping em lote concluído" : "Lote interrompido"), 3.0);
     }
 }
 
@@ -2366,6 +2730,7 @@ static void refresh_telemetry(app_t *st) {
     refresh_wifi_status(st);
     refresh_ota_status(st);
     refresh_ra_status(st);
+    refresh_scraper_status(st);
 
     if (st->offline_mock) {
         st->temp_mc = 34200;
@@ -2802,7 +3167,8 @@ static void draw_list_row(uint32_t *dst, int x, int y, int w, int h,
 }
 
 static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h,
-                              int plat_idx, const char *big_badge, const char *sub_line, uint32_t accent) {
+                              int plat_idx, const char *big_badge, const char *sub_line,
+                              uint32_t accent, const ultraos_img_t *art) {
     /* Abertura interna (18px de moldura chanfrada grossa ao redor) */
     int ix = x + 18, iy = y + 18, iw = w - 36, ih = h - 36;
     /* Fundo estudio escuro com holofote radial suave na cor de destaque */
@@ -2832,7 +3198,12 @@ static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h,
         }
     }
 
-    if (plat_idx >= 0 && plat_idx < 20) {
+    if (art && art->argb && art->w > 0 && art->h > 0) {
+        int ax = ix + (iw - art->w) / 2;
+        int ay = iy + (ih - art->h) / 2;
+        fill_rect_alpha(dst, ax + 6, ay + 8, art->w, art->h, RGB(0, 0, 0), 145);
+        blit_rgba_alpha(dst, ax, ay, art->argb, art->w, art->h, 255, 0, 0);
+    } else if (plat_idx >= 0 && plat_idx < 20) {
         int hw = 434;
         int hh = 294;
         if (hw > iw - 40) { hw = iw - 40; hh = (hw * UI_PLAT_HERO_H) / UI_PLAT_HERO_W; }
@@ -2849,9 +3220,11 @@ static void draw_showcase_art(uint32_t *dst, int x, int y, int w, int h,
         draw_utf8_centered_glow(dst, &UF_XL, ix + 36, scy - 44, iw - 72, 72, big_badge, accent, 80);
     }
 
-    /* Legenda limpa na base do estudio */
-    fill_rect_alpha(dst, ix + 96, iy + ih - 70, iw - 192, 1, accent, 105);
-    draw_utf8_centered_shadow(dst, &UF_SM, ix + 36, iy + ih - 56, iw - 72, 34, sub_line, RGB(196, 206, 218));
+    if (!(art && art->argb && art->w > 0 && art->h > 0)) {
+        /* Legenda limpa na base do estudio */
+        fill_rect_alpha(dst, ix + 96, iy + ih - 70, iw - 192, 1, accent, 105);
+        draw_utf8_centered_shadow(dst, &UF_SM, ix + 36, iy + ih - 56, iw - 72, 34, sub_line, RGB(196, 206, 218));
+    }
 
     /* Sombra interna profunda projetada pela moldura grossa sobre as 4 bordas da arte */
     for (int k = 0; k < 10; k++) {
@@ -2889,10 +3262,11 @@ static const char *perf_mode_label(int m) {
     return "Equil.";
 }
 
-#define SYS_COUNT 13
+#define SYS_COUNT 14
 static const char *SYS_LABELS[SYS_COUNT] = {
     "Wi-Fi",
     "Atualização OTA",
+    "Scraper (SteamGridDB)",
     "Brilho da Tela",
     "Volume DAC (ES9018K2M)",
     "SFX da Interface (PS5)",
@@ -2958,13 +3332,20 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         } else {
             snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", st->rom_count, pdir);
         }
-        draw_showcase_art(dst, fx, fy, fw, fh, -1, p->badge, sub, p->accent);
+        const ultraos_img_t *rom_art = NULL;
+        if (st->rom_count > 0 && st->rom_sel < st->rom_count && !st->rom_files[st->rom_sel].is_dir) {
+            char art_path[384];
+            if (ultraos_art_find_rom(p->dir, st->rom_files[st->rom_sel].name, art_path, sizeof(art_path)) == 0) {
+                rom_art = ultraos_img_cache_get(art_path, fw - 64, fh - 60);
+            }
+        }
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, p->badge, sub, p->accent, rom_art);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, active_core_label(p), active_core_runtime(p));
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
         draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
-                                  p->core_alt ? "Core [Y] · MENU · L3+Start Sair"
-                                              : "MENU: Menu · L3+Start Sair · L3+B Shader",
+                                  p->core_alt ? "[X] Menu/Scrape · [Y] Core · L3+Start Sair"
+                                              : "[X] Menu/Scrape · MENU: Menu · L3+Start Sair",
                                   RGB(190, 198, 208));
         draw_led_meter(dst, fx, ly_bar, fw, 24, st->rom_count > 0 ? 14 : 0);
         return;
@@ -2984,14 +3365,18 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         draw_utf8_ellipsis_shadow(dst, &UF_LG, rx + 40, ry + 32, rw - 80, p->name, RGB(242, 246, 250));
         char sub[128];
         snprintf(sub, sizeof(sub), "%d item(ns) · /roms/%s/", p->count, platform_dir_name(p));
-        draw_showcase_art(dst, fx, fy, fw, fh, -1, p->badge, sub, p->accent);
+        const ultraos_img_t *sys_art = NULL;
+        char sys_art_path[384];
+        if (ultraos_art_find_system(p->dir, sys_art_path, sizeof(sys_art_path)) == 0) {
+            sys_art = ultraos_img_cache_get(sys_art_path, fw - 64, fh - 60);
+        }
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, p->badge, sub, p->accent, sys_art);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, active_core_label(p), active_core_runtime(p));
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
         draw_utf8_ellipsis_shadow(dst, &UF_REG, fx, ly_cap, fw,
-                                  p->is_pico8 ? "PICO-8 integrado · .p8 / .p8.png"
-                                              : (st->ra_logged ? "RetroAchievements conectado"
-                                                               : "Faça login em Conquistas"),
+                                  p->is_pico8 ? "PICO-8 integrado · [X] Scrape"
+                                              : "[A] Abrir · [X] Scrape / Opções",
                                   RGB(190, 198, 208));
         draw_led_meter(dst, fx, ly_bar, fw, 24, p->count > 0 ? 12 : 4);
     } else if (st->cat == CAT_PORTS) {
@@ -3005,7 +3390,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
                           (idx == cur_sel), RGB(74, 222, 222));
         }
         draw_utf8_shadow(dst, &UF_LG, rx + 40, ry + 32, "Ports & PortMaster", RGB(242, 246, 250), 165);
-        draw_showcase_art(dst, fx, fy, fw, fh, -1, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222));
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, "PORTS", "Pasta /ports/ no microSD FAT32", RGB(74, 222, 222), NULL);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "AARCH64 · ARMHF", "EM BREVE");
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
@@ -3049,7 +3434,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
         } else {
             snprintf(sub, sizeof(sub), "%d pasta(s)/faixa(s) na raiz", st->music_count);
         }
-        draw_showcase_art(dst, fx, fy, fw, fh, -1, "HI-FI", sub, RGB(255, 159, 67));
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, "HI-FI", sub, RGB(255, 159, 67), NULL);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "ES9018K2M · ALSA", "48 KHZ");
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
@@ -3084,7 +3469,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             snprintf(sub, sizeof(sub), "Hardcore: %s pts · Softcore: %s pts",
                      st->ra_score[0] ? st->ra_score : "0",
                      st->ra_soft_score[0] ? st->ra_soft_score : "0");
-            draw_showcase_art(dst, fx, fy, fw, fh, -1, "RA", sub, RGB(250, 204, 21));
+            draw_showcase_art(dst, fx, fy, fw, fh, -1, "RA", sub, RGB(250, 204, 21), NULL);
             draw_oled_spec_pill(dst, fx, py_pill, fw, 74, "CONECTADO",
                                 st->cfg.ra_mode ? "HARDCORE" : "SOFTCORE");
             fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
@@ -3125,7 +3510,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             draw_utf8_shadow(dst, &UF_LG, rx + 40, ry + 32, "RetroAchievements", RGB(242, 246, 250), 165);
             draw_showcase_art(dst, fx, fy, fw, fh, -1, "RA",
                               st->ra_msg[0] ? st->ra_msg : "Insira usuário e senha para conectar",
-                              RGB(250, 204, 21));
+                              RGB(250, 204, 21), NULL);
             draw_oled_spec_pill(dst, fx, py_pill, fw, 74,
                                 (strcmp(st->wifi_state, "CONNECTED") == 0) ? "WI-FI PRONTO" : "SEM WI-FI",
                                 "DESCONECTADO");
@@ -3161,23 +3546,28 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
                     copy_str(val, sizeof(val), ULTRAOS_VER);
                 }
                 break;
-            case 2: snprintf(val, sizeof(val), "%d%%", st->cfg.brightness_pct); break;
-            case 3: snprintf(val, sizeof(val), "%d%%", st->cfg.volume_pct); break;
-            case 4: copy_str(val, sizeof(val), sfx_mode_label(st->cfg.sfx_mode)); break;
-            case 5: copy_str(val, sizeof(val), wave_mode_label(st->cfg.wave_mode)); break;
-            case 6: copy_str(val, sizeof(val), perf_mode_label(st->cfg.perf_mode)); break;
-            case 7: copy_str(val, sizeof(val), "TOCAR"); break;
-            case 8: copy_str(val, sizeof(val), "ABRIR"); break;
+            case 2:
+                if (st->bg_kind == BG_SCRAPER_BATCH) snprintf(val, sizeof(val), "%d%%", st->scraper_progress);
+                else copy_str(val, sizeof(val), st->scraper_has_key ? "SGDB" : "KEY");
+                break;
+            case 3: snprintf(val, sizeof(val), "%d%%", st->cfg.brightness_pct); break;
+            case 4: snprintf(val, sizeof(val), "%d%%", st->cfg.volume_pct); break;
+            case 5: copy_str(val, sizeof(val), sfx_mode_label(st->cfg.sfx_mode)); break;
+            case 6: copy_str(val, sizeof(val), wave_mode_label(st->cfg.wave_mode)); break;
+            case 7: copy_str(val, sizeof(val), perf_mode_label(st->cfg.perf_mode)); break;
+            case 8: copy_str(val, sizeof(val), "TOCAR"); break;
             case 9: copy_str(val, sizeof(val), "ABRIR"); break;
-            case 10: copy_str(val, sizeof(val), "MEM"); break;
-            case 11: copy_str(val, sizeof(val), "REBOOT"); break;
-            case 12: copy_str(val, sizeof(val), "OFF"); break;
+            case 10: copy_str(val, sizeof(val), "ABRIR"); break;
+            case 11: copy_str(val, sizeof(val), "MEM"); break;
+            case 12: copy_str(val, sizeof(val), "REBOOT"); break;
+            case 13: copy_str(val, sizeof(val), "OFF"); break;
             default: break;
             }
-            uint32_t acc = (idx == 12) ? RGB(244, 114, 182)
-                         : ((idx == 11 || idx == 10) ? RGB(255, 159, 67)
+            uint32_t acc = (idx == 13) ? RGB(244, 114, 182)
+                         : ((idx == 12 || idx == 11) ? RGB(255, 159, 67)
                          : ((idx == 1 && strcmp(st->ota_state, "AVAILABLE") == 0) ? RGB(110, 247, 178)
-                         : RGB(74, 222, 222)));
+                         : ((idx == 2 && st->scraper_has_key) ? RGB(110, 247, 178)
+                         : RGB(74, 222, 222))));
             draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
                           SYS_LABELS[idx], val, (idx == cur_sel), acc);
         }
@@ -3217,13 +3607,21 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             }
             break;
         case 2:
+            big = "SGDB";
+            copy_str(sub, sizeof(sub), st->scraper_has_key ? "SteamGridDB API v2 pronto" : "Configure sua API Key");
+            snprintf(oled_l, sizeof(oled_l), "PLATAFORMAS: %d / %d", scraper_selected_plat_count(st), PLATFORM_COUNT);
+            copy_str(oled_r, sizeof(oled_r), st->scraper_has_key ? "ATIVO" : "SEM KEY");
+            meter = (scraper_selected_plat_count(st) * 24) / PLATFORM_COUNT;
+            acc = st->scraper_has_key ? RGB(110, 247, 178) : RGB(255, 159, 67);
+            break;
+        case 3:
             big = "LUZ";
             snprintf(sub, sizeof(sub), "Brilho PWM: %d / %d", st->cur_backlight, st->max_backlight);
             snprintf(oled_l, sizeof(oled_l), "BACKLIGHT · %d%%", st->cfg.brightness_pct);
             copy_str(oled_r, sizeof(oled_r), "←/→ AJUSTA");
             meter = (st->cfg.brightness_pct * 24 + 50) / 100;
             break;
-        case 3:
+        case 4:
             big = "DAC";
             copy_str(sub, sizeof(sub), st->audio_info);
             copy_str(oled_l, sizeof(oled_l), "ES9018K2M");
@@ -3231,7 +3629,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             meter = (st->cfg.volume_pct * 24 + 50) / 100;
             acc = RGB(255, 159, 67);
             break;
-        case 4:
+        case 5:
             big = "SFX";
             copy_str(sub, sizeof(sub), "Assinatura espacial estilo PS5");
             snprintf(oled_l, sizeof(oled_l), "SFX: %s", sfx_mode_label(st->cfg.sfx_mode));
@@ -3239,28 +3637,28 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             meter = st->cfg.sfx_mode * 12;
             acc = RGB(155, 107, 255);
             break;
-        case 5:
+        case 6:
             big = "PSP";
             copy_str(sub, sizeof(sub), "2 ondas assíncronas em cores");
             snprintf(oled_l, sizeof(oled_l), "ONDAS: %s", wave_mode_label(st->cfg.wave_mode));
             copy_str(oled_r, sizeof(oled_r), "←/→ OU [A]");
             meter = st->cfg.wave_mode * 8;
             break;
-        case 6:
+        case 7:
             big = "CPU";
             copy_str(sub, sizeof(sub), "policy0 (A53) + policy4 (A72)");
             snprintf(oled_l, sizeof(oled_l), "PERFIL: %s", perf_mode_label(st->cfg.perf_mode));
             meter = (st->cfg.perf_mode == 1) ? 8 : ((st->cfg.perf_mode == 2) ? 24 : 16);
             acc = RGB(255, 159, 67);
             break;
-        case 7:
+        case 8:
             big = "PS5";
             copy_str(sub, sizeof(sub), "Sequência de 4 SFX no DAC");
             copy_str(oled_l, sizeof(oled_l), "PRESSIONE [A] PARA TESTAR");
             meter = 20;
             acc = RGB(155, 107, 255);
             break;
-        case 8:
+        case 9:
             big = "RA";
             copy_str(sub, sizeof(sub), "Configurar RetroArch manualmente");
             copy_str(oled_l, sizeof(oled_l), "XMB · SCALE 0.75");
@@ -3268,21 +3666,21 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             meter = 18;
             acc = RGB(74, 222, 222);
             break;
-        case 9:
+        case 10:
             big = "DIAG";
             copy_str(sub, sizeof(sub), "eMMC RO · /stock · Botões + TMR");
             snprintf(oled_l, sizeof(oled_l), "EMMC ESCRITAS: %s", st->emmc_wr);
             copy_str(oled_r, sizeof(oled_r), "RO");
             meter = (strcmp(st->emmc_wr, "0") == 0) ? 24 : 12;
             break;
-        case 10:
+        case 11:
             big = "SLEEP";
             copy_str(sub, sizeof(sub), "Suspensão profunda + restore DAC");
             copy_str(oled_l, sizeof(oled_l), "POWER CURTO OU [A]");
             meter = 14;
             acc = RGB(255, 159, 67);
             break;
-        case 11:
+        case 12:
             big = "BOOT";
             copy_str(sub, sizeof(sub), "Sync FAT32 + reinício limpo");
             copy_str(oled_l, sizeof(oled_l), "ATALHO: SEL+STA (1S)");
@@ -3298,7 +3696,7 @@ static void draw_xmb_content(uint32_t *dst, const app_t *st) {
             break;
         }
         draw_utf8_ellipsis_shadow(dst, &UF_LG, rx + 40, ry + 32, rw - 80, SYS_LABELS[cur_sel], RGB(242, 246, 250));
-        draw_showcase_art(dst, fx, fy, fw, fh, -1, big, sub, acc);
+        draw_showcase_art(dst, fx, fy, fw, fh, -1, big, sub, acc, NULL);
         draw_oled_spec_pill(dst, fx, py_pill, fw, 74, oled_l, oled_r);
         fill_rect(dst, fx, gy_rule, fw, 2, RGB(16, 18, 22));
         fill_rect(dst, fx, gy_rule + 2, fw, 1, RGB(78, 84, 94));
@@ -3407,7 +3805,7 @@ static void draw_wifi_view(uint32_t *dst, const app_t *st) {
                     ? RGB(255, 159, 67) : RGB(74, 222, 222));
     const char *big = (st->bg_kind == BG_WIFI_SCAN) ? "SCAN" : (is_conn ? "WIFI" : (is_off ? "OFF" : "WIFI"));
     draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, -1, big,
-                      st->wifi_msg[0] ? st->wifi_msg : "bcmdhd RO + wpa_supplicant", acc);
+                      st->wifi_msg[0] ? st->wifi_msg : "bcmdhd RO + wpa_supplicant", acc, NULL);
 
     char st_txt[48];
     copy_str(st_txt, sizeof(st_txt),
@@ -3496,7 +3894,7 @@ static void draw_ota_view(uint32_t *dst, const app_t *st) {
     uint32_t acc = is_err ? RGB(244, 114, 182) : ((is_ready || is_avail) ? RGB(110, 247, 178) : RGB(155, 107, 255));
     const char *big = is_ready ? "✓ OK" : (is_avail && st->ota_latest[0] ? st->ota_latest : "OTA");
     draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, -1, big,
-                      st->ota_msg[0] ? st->ota_msg : "Pronto para verificar atualizações", acc);
+                      st->ota_msg[0] ? st->ota_msg : "Pronto para verificar atualizações", acc, NULL);
 
     draw_kv_card(dst, rx + 36, ry + 458, rw - 72, "VERSÃO INSTALADA", "UltraOS " ULTRAOS_VER, RGB(74, 222, 222));
     draw_kv_card(dst, rx + 36, ry + 568, rw - 72, "DISPONÍVEL NO GITHUB",
@@ -4007,6 +4405,366 @@ static void draw_music_player_view(uint32_t *dst, const app_t *st, double t, flo
     }
 }
 
+static void draw_context_menu(uint32_t *dst, const app_t *st) {
+    fill_rect_alpha(dst, 0, 160, LW, LH - 160, RGB(4, 6, 10), 186);
+    int is_rom = st->ctx_is_rom;
+    int count = is_rom ? 5 : 4;
+    int w = 780;
+    int h = 132 + count * 76;
+    int x = (LW - w) / 2;
+    int y = (LH - h) / 2 + 24;
+    draw_plate_panel(dst, x, y, w, h);
+
+    const char *title = "OPÇÕES";
+    if (st->ctx_plat_idx >= 0 && st->ctx_plat_idx < PLATFORM_COUNT) {
+        if (is_rom && st->ctx_rom_idx >= 0 && st->ctx_rom_idx < st->rom_count) {
+            const file_item_t *it = &st->rom_files[st->ctx_rom_idx];
+            title = it->display[0] ? it->display : it->name;
+        } else {
+            title = g_platforms[st->ctx_plat_idx].name;
+        }
+    }
+    draw_utf8_ellipsis_glow(dst, &UF_LG, x + 44, y + 30, w - 88, title, RGB(114, 240, 240), 70);
+    fill_rect(dst, x + 36, y + 88, w - 72, 2, RGB(16, 18, 22));
+    fill_rect(dst, x + 36, y + 90, w - 72, 1, RGB(78, 84, 94));
+
+    const platform_t *p = &g_platforms[st->ctx_plat_idx >= 0 && st->ctx_plat_idx < PLATFORM_COUNT ? st->ctx_plat_idx : 0];
+    int fav = 0;
+    if (is_rom && st->ctx_rom_idx >= 0 && st->ctx_rom_idx < st->rom_count) {
+        fav = is_favorite(st, p->dir, st->rom_files[st->ctx_rom_idx].name);
+    }
+
+    for (int i = 0; i < count; i++) {
+        const char *lbl = "";
+        const char *badge = "";
+        uint32_t acc = RGB(74, 222, 222);
+        if (i == 0) {
+            lbl = "Scrape (SteamGridDB)";
+            badge = st->scraper_has_key ? "BUSCAR" : "KEY";
+            acc = st->scraper_has_key ? RGB(110, 247, 178) : RGB(255, 159, 67);
+        } else if (i == 1) {
+            lbl = "Buscar com Outro Nome";
+            badge = "EDITAR";
+            acc = RGB(74, 222, 222);
+        } else if (is_rom && i == 2) {
+            lbl = fav ? "Remover dos Favoritos" : "Adicionar aos Favoritos";
+            badge = fav ? "★" : "FAV";
+            acc = RGB(250, 204, 21);
+        } else if ((is_rom && i == 3) || (!is_rom && i == 2)) {
+            lbl = "Remover Arte Local";
+            badge = "DEL";
+            acc = RGB(244, 114, 182);
+        } else {
+            lbl = "Fechar";
+            badge = "B";
+            acc = RGB(160, 172, 186);
+        }
+        draw_list_row(dst, x + 36, y + 110 + i * 76, w - 72, 66, lbl, badge, (i == st->ctx_sel), acc);
+    }
+}
+
+static void draw_scraper_view(uint32_t *dst, const app_t *st) {
+    draw_utf8_shadow(dst, &UF_LG, 54, 186, "SCRAPER STEAMGRIDDB  //  ULTRAOS " ULTRAOS_VER, RGB(240, 246, 252), 180);
+    fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
+    fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
+
+    const int lx = 56, ly = 266, lw = 812, rh = 98, gap = 16;
+    int pcnt = scraper_selected_plat_count(st);
+    const char *labels[6] = {
+        "API Key (SteamGridDB)",
+        "Plataformas do Lote",
+        (st->bg_kind == BG_SCRAPER_BATCH) ? "Scraping em andamento..." : "Iniciar Scraping em Lote",
+        "Sobrescrever Existentes",
+        "Tipo de Arte (Lote)",
+        "Limpar Cache de Miniaturas"
+    };
+    for (int i = 0; i < 6; i++) {
+        char badge[24] = "";
+        uint32_t acc = RGB(74, 222, 222);
+        switch (i) {
+        case 0:
+            copy_str(badge, sizeof(badge), st->scraper_has_key ? "ATIVA" : "DEFINIR");
+            acc = st->scraper_has_key ? RGB(110, 247, 178) : RGB(255, 159, 67);
+            break;
+        case 1:
+            snprintf(badge, sizeof(badge), "%d/%d", pcnt, PLATFORM_COUNT);
+            acc = (pcnt > 0) ? RGB(74, 222, 222) : RGB(244, 114, 182);
+            break;
+        case 2:
+            if (st->bg_kind == BG_SCRAPER_BATCH) {
+                snprintf(badge, sizeof(badge), "%d%%", st->scraper_progress);
+                acc = RGB(255, 159, 67);
+            } else {
+                copy_str(badge, sizeof(badge), "INICIAR");
+                acc = RGB(110, 247, 178);
+            }
+            break;
+        case 3:
+            copy_str(badge, sizeof(badge), st->cfg.scraper_overwrite ? "SIM" : "NÃO");
+            acc = st->cfg.scraper_overwrite ? RGB(255, 159, 67) : RGB(155, 107, 255);
+            break;
+        case 4:
+            copy_str(badge, sizeof(badge), scraper_kind_label(st->cfg.scraper_kind));
+            acc = RGB(56, 189, 248);
+            break;
+        default:
+            copy_str(badge, sizeof(badge), "LIMPAR");
+            acc = RGB(244, 114, 182);
+            break;
+        }
+        draw_list_row(dst, lx, ly + i * (rh + gap), lw, rh, labels[i], badge, (i == st->scraper_sel), acc);
+    }
+
+    draw_plate_panel(dst, lx, 980, lw, 340);
+    draw_utf8_shadow(dst, &UF_MD, lx + 34, 1012, "COMO USAR O SCRAPER", RGB(255, 159, 67), 160);
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, lx + 34, 1068, lw - 68, "• Chave grátis em steamgriddb.com/profile/preferences/api", RGB(214, 224, 236));
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, lx + 34, 1110, lw - 68, "• Ou coloque em /steamgriddb-key.txt na raiz do microSD", RGB(214, 224, 236));
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, lx + 34, 1152, lw - 68, "• Pressione [X] em um console ou jogo para escolher a capa", RGB(110, 247, 178));
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, lx + 34, 1194, lw - 68, "• Artes salvas no SD em /ultraos/media/ (eMMC intacto)", RGB(160, 172, 186));
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, lx + 34, 1236, lw - 68, "• Log: /data/ultraos-scraper.log (API Key nunca é logada)", RGB(156, 168, 182));
+
+    const int rx = 910, ry = 266, rw = 636, rh_p = 1054;
+    draw_plate_panel(dst, rx, ry, rw, rh_p);
+    int is_err = (strcmp(st->scraper_state, "ERROR") == 0);
+    int is_run = (st->bg_kind == BG_SCRAPER_BATCH);
+    uint32_t acc = is_err ? RGB(244, 114, 182) : (is_run ? RGB(255, 159, 67) : (st->scraper_has_key ? RGB(110, 247, 178) : RGB(74, 222, 222)));
+    const char *big = is_run ? "..." : (st->scraper_has_key ? "SGDB" : "KEY");
+    draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, -1, big,
+                      st->scraper_msg[0] ? st->scraper_msg : "Pronto para buscar artes", acc, NULL);
+
+    char key_val[64];
+    if (st->scraper_has_key) {
+        snprintf(key_val, sizeof(key_val), "Ativa (%s)", st->scraper_key_hint[0] ? st->scraper_key_hint : "****");
+    } else {
+        copy_str(key_val, sizeof(key_val), "Não configurada");
+    }
+    draw_kv_card(dst, rx + 36, ry + 458, rw - 72, "STEAMGRIDDB API KEY", key_val,
+                 st->scraper_has_key ? RGB(110, 247, 178) : RGB(255, 159, 67));
+
+    char plat_val[64];
+    snprintf(plat_val, sizeof(plat_val), "%d de %d selecionada(s)", pcnt, PLATFORM_COUNT);
+    draw_kv_card(dst, rx + 36, ry + 568, rw - 72, "PLATAFORMAS NO LOTE", plat_val, RGB(74, 222, 222));
+
+    char prog_val[64];
+    if (st->scraper_total > 0) {
+        snprintf(prog_val, sizeof(prog_val), "%d/%d · %d salva(s)", st->scraper_done, st->scraper_total, st->scraper_saved);
+    } else {
+        snprintf(prog_val, sizeof(prog_val), "Tipo: %s · %s", scraper_kind_label(st->cfg.scraper_kind),
+                 st->cfg.scraper_overwrite ? "Sobrescreve" : "Só sem arte");
+    }
+    draw_kv_card(dst, rx + 36, ry + 678, rw - 72, "PROGRESSO / MODO", prog_val, RGB(236, 244, 252));
+
+    char pline[64];
+    snprintf(pline, sizeof(pline), "Progresso: %d%% · Estado: %s", st->scraper_progress,
+             st->scraper_state[0] ? st->scraper_state : "IDLE");
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, rx + 40, ry + 812, rw - 80, pline, RGB(190, 198, 208));
+    draw_led_meter(dst, rx + 36, ry + 850, rw - 72, 24, (st->scraper_progress * 24 + 50) / 100);
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, rx + 40, ry + 924, rw - 80,
+                              "[A] Selecionar · [B] Voltar", RGB(156, 168, 182));
+}
+
+static void draw_scraper_plats_view(uint32_t *dst, const app_t *st) {
+    draw_utf8_shadow(dst, &UF_LG, 54, 186, "PLATAFORMAS DO SCRAPER", RGB(240, 246, 252), 180);
+    fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
+    fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
+
+    const int lx = 56, ly = 266, lw = 812, rh = 90, gap = 14, visible = 9;
+    for (int vi = 0; vi < visible; vi++) {
+        int idx = st->scraper_plats_scroll + vi;
+        if (idx >= PLATFORM_COUNT) break;
+        int on = (st->cfg.scraper_plat_mask & (1u << idx)) ? 1 : 0;
+        draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                      g_platforms[idx].name, on ? "✓ SIM" : "NÃO",
+                      (idx == st->scraper_plats_sel),
+                      on ? RGB(110, 247, 178) : RGB(120, 132, 148));
+    }
+
+    int sel = st->scraper_plats_sel;
+    if (sel < 0 || sel >= PLATFORM_COUNT) sel = 0;
+    const platform_t *p = &g_platforms[sel];
+    int on = (st->cfg.scraper_plat_mask & (1u << sel)) ? 1 : 0;
+    int pcnt = scraper_selected_plat_count(st);
+
+    const int rx = 910, ry = 266, rw = 636, rh_p = 1018;
+    draw_plate_panel(dst, rx, ry, rw, rh_p);
+    const ultraos_img_t *sys_art = NULL;
+    char apath[384];
+    if (ultraos_art_find_system(p->dir, apath, sizeof(apath)) == 0) {
+        sys_art = ultraos_img_cache_get(apath, rw - 112, 340);
+    }
+    char sub[128];
+    snprintf(sub, sizeof(sub), "%d jogo(s) · /roms/%s/", p->count, platform_dir_name(p));
+    draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, -1, p->badge, sub, p->accent, sys_art);
+
+    draw_kv_card(dst, rx + 36, ry + 458, rw - 72, "PLATAFORMA SELECIONADA",
+                 on ? "INCLUÍDA NO LOTE" : "IGNORADA NO LOTE",
+                 on ? RGB(110, 247, 178) : RGB(160, 172, 186));
+    char cnt_buf[64];
+    snprintf(cnt_buf, sizeof(cnt_buf), "%d de %d consoles marcados", pcnt, PLATFORM_COUNT);
+    draw_kv_card(dst, rx + 36, ry + 568, rw - 72, "TOTAL HABILITADO", cnt_buf, RGB(74, 222, 222));
+    draw_kv_card(dst, rx + 36, ry + 678, rw - 72, "CONTROLES", "[A] Alternar · [Y] Todas/Nenhuma", RGB(255, 159, 67));
+
+    draw_utf8_shadow(dst, &UF_SM, rx + 40, ry + 812, "L2 / R2: Pular 7 plataformas", RGB(190, 198, 208), 140);
+    draw_led_meter(dst, rx + 36, ry + 850, rw - 72, 24, (pcnt * 24) / PLATFORM_COUNT);
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, rx + 40, ry + 924, rw - 80,
+                              "[B] Salvar e voltar ao Scraper", RGB(156, 168, 182));
+}
+
+static void draw_scraper_results_view(uint32_t *dst, const app_t *st) {
+    char hdr[140];
+    snprintf(hdr, sizeof(hdr), "BUSCA SGDB: %.48s", st->sgdb_query[0] ? st->sgdb_query : "...");
+    draw_utf8_ellipsis_shadow(dst, &UF_LG, 54, 186, 1492, hdr, RGB(240, 246, 252));
+    fill_rect(dst, 54, 232, 560, 3, RGB(74, 222, 222));
+    fill_rect(dst, 614, 232, 460, 3, RGB(255, 159, 67));
+    fill_rect(dst, 1074, 232, 472, 3, RGB(155, 107, 255));
+
+    const int lx = 56, ly = 266, lw = 812, rh = 90, gap = 14, visible = 9;
+    if (st->bg_kind == BG_SCRAPER_SEARCH) {
+        draw_list_row(dst, lx, ly, lw, rh, "Buscando no SteamGridDB...", "...", 1, RGB(255, 159, 67));
+    } else if (st->sgdb_res_count == 0) {
+        draw_list_row(dst, lx, ly, lw, rh,
+                      st->scraper_msg[0] ? st->scraper_msg : "Nenhum resultado encontrado",
+                      "0", 1, RGB(244, 114, 182));
+        draw_utf8_ellipsis_shadow(dst, &UF_MD, lx + 30, ly + 132, lw - 60,
+                                  "Pressione [Y] para buscar com outro nome", RGB(164, 178, 194));
+    } else {
+        for (int vi = 0; vi < visible; vi++) {
+            int idx = st->sgdb_res_scroll + vi;
+            if (idx >= st->sgdb_res_count) break;
+            const sgdb_res_t *r = &st->sgdb_res[idx];
+            char badge[24];
+            if (r->year[0]) copy_str(badge, sizeof(badge), r->year);
+            else if (r->verified) copy_str(badge, sizeof(badge), "✓ OK");
+            else copy_str(badge, sizeof(badge), "SGDB");
+            draw_list_row(dst, lx, ly + vi * (rh + gap), lw, rh,
+                          r->name, badge, (idx == st->sgdb_res_sel),
+                          r->verified ? RGB(110, 247, 178) : RGB(74, 222, 222));
+        }
+    }
+
+    const int rx = 910, ry = 266, rw = 636, rh_p = 1018;
+    draw_plate_panel(dst, rx, ry, rw, rh_p);
+    const char *big = (st->bg_kind == BG_SCRAPER_SEARCH) ? "..." : (st->sgdb_res_count > 0 ? "SGDB" : "—");
+    uint32_t acc = (st->bg_kind == BG_SCRAPER_SEARCH) ? RGB(255, 159, 67)
+                 : (st->sgdb_res_count > 0 ? RGB(110, 247, 178) : RGB(244, 114, 182));
+    draw_showcase_art(dst, rx + 36, ry + 36, rw - 72, 390, -1, big,
+                      st->sgdb_is_rom ? "Selecione o jogo correto" : "Selecione a arte do console",
+                      acc, NULL);
+
+    char sel_txt[96] = "—";
+    char id_txt[48] = "—";
+    if (st->sgdb_res_count > 0 && st->sgdb_res_sel >= 0 && st->sgdb_res_sel < st->sgdb_res_count) {
+        const sgdb_res_t *sr = &st->sgdb_res[st->sgdb_res_sel];
+        copy_str(sel_txt, sizeof(sel_txt), sr->name);
+        snprintf(id_txt, sizeof(id_txt), "ID %d%s%s", sr->id,
+                 sr->year[0] ? " · " : "", sr->year[0] ? sr->year : "");
+    }
+    draw_kv_card(dst, rx + 36, ry + 458, rw - 72, "RESULTADO SELECIONADO", sel_txt, RGB(236, 244, 252));
+    draw_kv_card(dst, rx + 36, ry + 568, rw - 72, "IDENTIFICADOR SGDB", id_txt, RGB(74, 222, 222));
+    char cnt_buf[64];
+    snprintf(cnt_buf, sizeof(cnt_buf), "%d resultado(s) · L2/R2 pagina", st->sgdb_res_count);
+    draw_kv_card(dst, rx + 36, ry + 678, rw - 72, "ENCONTRADOS", cnt_buf, RGB(255, 159, 67));
+
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, rx + 40, ry + 812, rw - 80,
+                              "[A] Ver todas as imagens", RGB(110, 247, 178));
+    draw_led_meter(dst, rx + 36, ry + 850, rw - 72, 24,
+                   st->sgdb_res_count > 0 ? ((st->sgdb_res_sel + 1) * 24) / st->sgdb_res_count : 0);
+    draw_utf8_ellipsis_shadow(dst, &UF_SM, rx + 40, ry + 924, rw - 80,
+                              "[Y] Editar busca · [B] Voltar", RGB(156, 168, 182));
+}
+
+static void draw_scraper_images_view(uint32_t *dst, const app_t *st) {
+    char hdr[140];
+    snprintf(hdr, sizeof(hdr), "IMAGENS: %.44s",
+             st->sgdb_img_game_name[0] ? st->sgdb_img_game_name : st->sgdb_query);
+    draw_utf8_ellipsis_shadow(dst, &UF_LG, 54, 178, 1080, hdr, RGB(240, 246, 252));
+
+    int total = st->sgdb_img_count;
+    int pages = (total > 0) ? ((total + 7) / 8) : 1;
+    int cur_page = (st->sgdb_img_row_scroll / 2) + 1;
+    char pstat[48];
+    snprintf(pstat, sizeof(pstat), "%d/%d · Pág %d/%d", total > 0 ? (st->sgdb_img_sel + 1) : 0, total, cur_page, pages);
+    int pw = measure_utf8(&UF_SM, pstat);
+    draw_utf8_shadow(dst, &UF_SM, 1546 - pw, 188, pstat, RGB(114, 240, 240), 150);
+
+    /* Abas de tipo de arte (L1/R1) */
+    const int tab_y = 228, tab_h = 48;
+    for (int k = 0; k < 4; k++) {
+        int tx = 54 + k * 212;
+        int act = (k == st->sgdb_img_kind);
+        draw_btn_chip(dst, tx, tab_y, 196, tab_h, scraper_kind_label(k), act);
+    }
+    draw_utf8_shadow(dst, &UF_SM, 932, tab_y + 13, "L1/R1: Tipo · L2/R2: Página", RGB(164, 178, 194), 140);
+
+    const int gx0 = 48, gy0 = 300, cw = 352, ch = 486, gap_x = 32, gap_y = 26;
+    if (st->bg_kind == BG_SCRAPER_IMAGES) {
+        draw_plate_panel(dst, 360, 560, 880, 220);
+        draw_utf8_centered_glow(dst, &UF_LG, 360, 608, 880, 50, "Carregando imagens...", RGB(255, 159, 67), 70);
+        draw_utf8_centered_shadow(dst, &UF_SM, 360, 674, 880, 36,
+                                  st->scraper_msg[0] ? st->scraper_msg : "Consultando SteamGridDB API v2",
+                                  RGB(190, 198, 208));
+        return;
+    }
+    if (total == 0) {
+        draw_plate_panel(dst, 340, 560, 920, 220);
+        draw_utf8_centered_glow(dst, &UF_LG, 340, 608, 920, 50, "Nenhuma imagem nesta categoria", RGB(244, 114, 182), 60);
+        draw_utf8_centered_shadow(dst, &UF_SM, 340, 674, 920, 36,
+                                  "Use L1/R1 para alternar GRIDS / LOGOS / HEROES / ICONS",
+                                  RGB(190, 198, 208));
+        return;
+    }
+
+    int start_idx = st->sgdb_img_row_scroll * 4;
+    for (int slot = 0; slot < 8; slot++) {
+        int idx = start_idx + slot;
+        if (idx >= total) break;
+        int col = slot % 4;
+        int row = slot / 4;
+        int cx = gx0 + col * (cw + gap_x);
+        int cy = gy0 + row * (ch + gap_y);
+        int sel = (idx == st->sgdb_img_sel);
+        const sgdb_img_t *im = &st->sgdb_imgs[idx];
+
+        draw_plate_panel(dst, cx, cy, cw, ch);
+        if (sel) {
+            draw_round_border(dst, cx - 2, cy - 2, cw + 4, ch + 4, 18, 4, RGB(74, 222, 222), 255);
+            draw_round_border(dst, cx + 2, cy + 2, cw - 4, ch - 4, 16, 2, RGB(255, 159, 67), 220);
+        }
+
+        const int bx = cx + 14, by = cy + 14, bw = cw - 28, bh = 402;
+        draw_recess_panel(dst, bx, by, bw, bh);
+
+        char tpath[96];
+        snprintf(tpath, sizeof(tpath), "/tmp/ultraos-sgdb-thumbs/%d.img", im->id);
+        const ultraos_img_t *thumb = ultraos_img_cache_get(tpath, bw - 16, bh - 16);
+        if (thumb && thumb->argb) {
+            int ax = bx + (bw - thumb->w) / 2;
+            int ay = by + (bh - thumb->h) / 2;
+            blit_rgba_alpha(dst, ax, ay, thumb->argb, thumb->w, thumb->h, 255, 0, 0);
+        } else {
+            draw_utf8_centered(dst, &UF_SM, bx, by, bw, bh, "Carregando...", RGB(132, 148, 166));
+        }
+
+        char meta[64];
+        if (im->w > 0 && im->h > 0) {
+            snprintf(meta, sizeof(meta), "%dx%d%s%s", im->w, im->h,
+                     im->style[0] ? " · " : "", im->style[0] ? im->style : "");
+        } else {
+            copy_str(meta, sizeof(meta), im->style[0] ? im->style : "Estática");
+        }
+        draw_utf8_ellipsis_shadow(dst, &UF_SM, cx + 18, cy + 432, cw - 36, meta,
+                                  sel ? RGB(142, 240, 244) : RGB(196, 206, 218));
+    }
+
+    const char *foot = (st->bg_kind == BG_SCRAPER_APPLY)
+        ? "Baixando e aplicando arte em alta resolução..."
+        : "[A] Aplicar esta arte · D-Pad: Navegar · L1/R1: Tipo · L2/R2: Página · [B] Voltar";
+    draw_utf8_centered_shadow(dst, &UF_SM, 60, 1344, 1480, 36, foot,
+                              (st->bg_kind == BG_SCRAPER_APPLY) ? RGB(255, 159, 67) : RGB(172, 186, 200));
+}
+
 static void render_frame(const app_t *st, double t, float peak) {
     memcpy(g_canvas, g_bg, sizeof(g_bg));
     draw_psp_waves(g_canvas, t, st->cfg.wave_mode, st->wave_boost);
@@ -4018,10 +4776,25 @@ static void render_frame(const app_t *st, double t, float peak) {
         draw_wifi_view(g_canvas, st);
     } else if (st->view == VIEW_OTA) {
         draw_ota_view(g_canvas, st);
+    } else if (st->view == VIEW_SCRAPER) {
+        draw_scraper_view(g_canvas, st);
+    } else if (st->view == VIEW_SCRAPER_PLATS) {
+        draw_scraper_plats_view(g_canvas, st);
+    } else if (st->view == VIEW_SCRAPER_RESULTS) {
+        draw_scraper_results_view(g_canvas, st);
+    } else if (st->view == VIEW_SCRAPER_IMAGES) {
+        draw_scraper_images_view(g_canvas, st);
     } else if (st->view == VIEW_OSK) {
         draw_osk_view(g_canvas, st);
     } else if (st->view == VIEW_MUSIC_PLAYER) {
         draw_music_player_view(g_canvas, st, t, peak);
+    } else if (st->view == VIEW_CONTEXT) {
+        static app_t g_ctx_bg;
+        g_ctx_bg = *st;
+        g_ctx_bg.view = st->ctx_return_view;
+        draw_xmb_bar(g_canvas, &g_ctx_bg);
+        draw_xmb_content(g_canvas, &g_ctx_bg);
+        draw_context_menu(g_canvas, st);
     } else {
         draw_xmb_bar(g_canvas, st);
         draw_xmb_content(g_canvas, st);
@@ -4373,11 +5146,11 @@ static int current_list_count(const app_t *st) {
 }
 
 static void adjust_sys_item(app_t *st, int idx, int dir) {
-    if (idx == 2) {
+    if (idx == 3) {
         adjust_bri(st, dir * 10);
-    } else if (idx == 3) {
-        adjust_vol(st, dir * 5);
     } else if (idx == 4) {
+        adjust_vol(st, dir * 5);
+    } else if (idx == 5) {
         st->cfg.sfx_mode = (st->cfg.sfx_mode + dir + 3) % 3;
         st->cfg_dirty = 1;
         ultraos_audio_set_sfx_mode(st->cfg.sfx_mode);
@@ -4385,14 +5158,14 @@ static void adjust_sys_item(app_t *st, int idx, int dir) {
         char msg[48];
         snprintf(msg, sizeof(msg), "SFX PS5: %s", sfx_mode_label(st->cfg.sfx_mode));
         show_toast(st, msg, 1.4);
-    } else if (idx == 5) {
+    } else if (idx == 6) {
         st->cfg.wave_mode = (st->cfg.wave_mode + dir + 4) % 4;
         st->cfg_dirty = 1;
         ultraos_audio_play(SFX_ITEM_MOVE);
         char msg[48];
         snprintf(msg, sizeof(msg), "Ondas PSP: %s", wave_mode_label(st->cfg.wave_mode));
         show_toast(st, msg, 1.4);
-    } else if (idx == 6) {
+    } else if (idx == 7) {
         st->cfg.perf_mode = (st->cfg.perf_mode + dir + 3) % 3;
         st->cfg_dirty = 1;
         apply_perf_mode(st->cfg.perf_mode, st->offline_mock);
@@ -4534,14 +5307,78 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             }
         } else if (steps[2] || steps[3]) {
             if (st->quick_sel <= 3) {
-                for (int k = 0; k < steps[2]; k++) adjust_sys_item(st, st->quick_sel + 2, -1);
-                for (int k = 0; k < steps[3]; k++) adjust_sys_item(st, st->quick_sel + 2, 1);
+                for (int k = 0; k < steps[2]; k++) adjust_sys_item(st, st->quick_sel + 3, -1);
+                for (int k = 0; k < steps[3]; k++) adjust_sys_item(st, st->quick_sel + 3, 1);
             }
         } else if (a_edge) {
-            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel + 2, 1);
+            if (st->quick_sel <= 3) adjust_sys_item(st, st->quick_sel + 3, 1);
             else if (st->quick_sel == 4) { st->view = st->prev_view; *do_sleep = 1; }
             else if (st->quick_sel == 5) *do_reboot = 1;
             else if (st->quick_sel == 6) *do_poweroff = 1;
+        }
+        return;
+    }
+
+    if (st->view == VIEW_CONTEXT) {
+        int count = st->ctx_is_rom ? 5 : 4;
+        if (b_edge || x_edge) {
+            st->view = st->ctx_return_view;
+            ultraos_audio_play(SFX_BACK);
+        } else if (steps[0] || steps[1]) {
+            int delta = steps[1] - steps[0];
+            if (delta != 0) {
+                int ns = (st->ctx_sel + delta) % count;
+                if (ns < 0) ns += count;
+                st->ctx_sel = ns;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (a_edge) {
+            int p_idx = st->ctx_plat_idx;
+            if (p_idx < 0 || p_idx >= PLATFORM_COUNT) p_idx = 0;
+            platform_t *p = &g_platforms[p_idx];
+            if (st->ctx_sel == 0) {
+                refresh_scraper_status(st);
+                if (!st->scraper_has_key && !st->offline_mock) {
+                    ultraos_audio_play(SFX_BACK);
+                    show_toast(st, "Configure a API Key em Sistema > Scraper", 2.6);
+                    st->view = VIEW_SCRAPER;
+                } else {
+                    ultraos_audio_play(SFX_CONFIRM);
+                    scraper_prepare_target(st, st->ctx_is_rom, p_idx, st->ctx_rom_idx, st->ctx_return_view);
+                    scraper_begin_search(st, st->sgdb_query);
+                }
+            } else if (st->ctx_sel == 1) {
+                refresh_scraper_status(st);
+                if (!st->scraper_has_key && !st->offline_mock) {
+                    ultraos_audio_play(SFX_BACK);
+                    show_toast(st, "Configure a API Key em Sistema > Scraper", 2.6);
+                    st->view = VIEW_SCRAPER;
+                } else {
+                    ultraos_audio_play(SFX_CONFIRM);
+                    scraper_prepare_target(st, st->ctx_is_rom, p_idx, st->ctx_rom_idx, st->ctx_return_view);
+                    open_osk(st, OSK_SCRAPER_QUERY, st->ctx_return_view, "Buscar no SteamGridDB", st->sgdb_query, 0);
+                }
+            } else if (st->ctx_is_rom && st->ctx_sel == 2) {
+                if (st->ctx_rom_idx >= 0 && st->ctx_rom_idx < st->rom_count) {
+                    int added = toggle_favorite(st, p->dir, st->rom_files[st->ctx_rom_idx].name);
+                    ultraos_audio_play(SFX_CHIME);
+                    show_toast(st, added ? "★ Adicionado aos favoritos" : "Removido dos favoritos", 1.6);
+                }
+                st->view = st->ctx_return_view;
+            } else if ((st->ctx_is_rom && st->ctx_sel == 3) || (!st->ctx_is_rom && st->ctx_sel == 2)) {
+                int rm = 0;
+                if (st->ctx_is_rom && st->ctx_rom_idx >= 0 && st->ctx_rom_idx < st->rom_count) {
+                    rm = ultraos_art_remove_rom(p->dir, st->rom_files[st->ctx_rom_idx].name);
+                } else if (!st->ctx_is_rom) {
+                    rm = ultraos_art_remove_system(p->dir);
+                }
+                ultraos_audio_play(rm > 0 ? SFX_CHIME : SFX_BACK);
+                show_toast(st, rm > 0 ? "Arte local removida" : "Nenhuma arte local encontrada", 1.8);
+                st->view = st->ctx_return_view;
+            } else {
+                st->view = st->ctx_return_view;
+                ultraos_audio_play(SFX_BACK);
+            }
         }
         return;
     }
@@ -4671,6 +5508,34 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             } else if (st->osk_purpose == OSK_RA_PASS) {
                 copy_str(st->ra_pending_pass, sizeof(st->ra_pending_pass), st->osk_buf);
                 st->view = st->osk_return_view;
+            } else if (st->osk_purpose == OSK_SGDB_KEY) {
+                if (!st->offline_mock) {
+                    pid_t kpid = fork();
+                    if (kpid == 0) {
+                        int dn = open("/dev/null", O_RDWR);
+                        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                        char *const argv[] = {
+                            (char *)"/usr/bin/ultraos-scraper", (char *)"set-key", st->osk_buf, NULL
+                        };
+                        execv("/usr/bin/ultraos-scraper", argv);
+                        _exit(127);
+                    } else if (kpid > 0) {
+                        waitpid(kpid, NULL, 0);
+                    }
+                    refresh_scraper_status(st);
+                } else {
+                    st->scraper_has_key = st->osk_buf[0] ? 1 : 0;
+                    copy_str(st->scraper_key_hint, sizeof(st->scraper_key_hint), "****TEST");
+                }
+                show_toast(st, st->osk_buf[0] ? "API Key SteamGridDB salva" : "API Key removida", 2.0);
+                st->view = st->osk_return_view;
+            } else if (st->osk_purpose == OSK_SCRAPER_QUERY) {
+                if (st->osk_buf[0]) {
+                    scraper_begin_search(st, st->osk_buf);
+                } else {
+                    show_toast(st, "Termo de busca vazio", 1.8);
+                    st->view = st->osk_return_view;
+                }
             } else {
                 st->view = st->osk_return_view;
             }
@@ -4772,6 +5637,209 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         return;
     }
 
+    if (st->view == VIEW_SCRAPER) {
+        if (b_edge) {
+            st->view = VIEW_XMB;
+            ultraos_audio_play(SFX_BACK);
+        } else if (x_edge && st->bg_kind == BG_SCRAPER_BATCH && st->bg_pid > 0) {
+            kill(-st->bg_pid, SIGTERM);
+            ultraos_audio_play(SFX_BACK);
+            show_toast(st, "Cancelando scraping em lote...", 1.8);
+        } else if (page_delta) {
+            int sscr = 0;
+            if (page_step_list(&st->scraper_sel, &sscr, 6, 6, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (steps[0] || steps[1]) {
+            int delta = steps[1] - steps[0];
+            if (delta != 0) {
+                int ns = (st->scraper_sel + delta) % 6;
+                if (ns < 0) ns += 6;
+                st->scraper_sel = ns;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if ((steps[2] || steps[3]) && (st->scraper_sel == 3 || st->scraper_sel == 4)) {
+            int delta = steps[3] - steps[2];
+            if (st->scraper_sel == 3 && (delta & 1)) {
+                st->cfg.scraper_overwrite ^= 1;
+                st->cfg_dirty = 1;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            } else if (st->scraper_sel == 4 && delta != 0) {
+                st->cfg.scraper_kind = (st->cfg.scraper_kind + delta + 4) % 4;
+                st->cfg_dirty = 1;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (a_edge) {
+            if (st->scraper_sel == 0) {
+                ultraos_audio_play(SFX_CONFIRM);
+                open_osk(st, OSK_SGDB_KEY, VIEW_SCRAPER, "API Key — SteamGridDB", "", 1);
+            } else if (st->scraper_sel == 1) {
+                ultraos_audio_play(SFX_CONFIRM);
+                st->view = VIEW_SCRAPER_PLATS;
+            } else if (st->scraper_sel == 2) {
+                if (st->bg_kind == BG_SCRAPER_BATCH && st->bg_pid > 0) {
+                    kill(-st->bg_pid, SIGTERM);
+                    ultraos_audio_play(SFX_BACK);
+                    show_toast(st, "Cancelando scraping em lote...", 1.8);
+                } else if (!st->scraper_has_key && !st->offline_mock) {
+                    ultraos_audio_play(SFX_BACK);
+                    show_toast(st, "Configure a API Key primeiro", 2.0);
+                } else if (scraper_selected_plat_count(st) == 0) {
+                    ultraos_audio_play(SFX_BACK);
+                    show_toast(st, "Selecione ao menos 1 plataforma", 2.0);
+                } else {
+                    char csv[256];
+                    scraper_build_plats_csv(st, csv, sizeof(csv));
+                    ultraos_audio_play(SFX_CONFIRM);
+                    show_toast(st, "Iniciando scraping em lote...", 2.2);
+                    start_bg_task4(st, BG_SCRAPER_BATCH, "/usr/bin/ultraos-scraper", "batch",
+                                   csv, st->cfg.scraper_overwrite ? "1" : "0",
+                                   scraper_kind_api(st->cfg.scraper_kind));
+                }
+            } else if (st->scraper_sel == 3) {
+                st->cfg.scraper_overwrite ^= 1;
+                st->cfg_dirty = 1;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            } else if (st->scraper_sel == 4) {
+                st->cfg.scraper_kind = (st->cfg.scraper_kind + 1) % 4;
+                st->cfg_dirty = 1;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            } else if (st->scraper_sel == 5) {
+                ultraos_img_cache_clear();
+                if (!st->offline_mock) {
+                    pid_t cpid = fork();
+                    if (cpid == 0) {
+                        int dn = open("/dev/null", O_RDWR);
+                        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                        char *const argv[] = { (char *)"/usr/bin/ultraos-scraper", (char *)"clear-cache", NULL };
+                        execv("/usr/bin/ultraos-scraper", argv);
+                        _exit(127);
+                    } else if (cpid > 0) {
+                        waitpid(cpid, NULL, 0);
+                    }
+                    refresh_scraper_status(st);
+                }
+                ultraos_audio_play(SFX_CHIME);
+                show_toast(st, "Cache de miniaturas limpo", 1.8);
+            }
+        }
+        return;
+    }
+
+    if (st->view == VIEW_SCRAPER_PLATS) {
+        if (b_edge) {
+            if (st->cfg_dirty) save_config(st);
+            st->view = VIEW_SCRAPER;
+            ultraos_audio_play(SFX_BACK);
+        } else if (page_delta) {
+            if (page_step_list(&st->scraper_plats_sel, &st->scraper_plats_scroll, PLATFORM_COUNT, 9, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (steps[0] || steps[1]) {
+            int delta = steps[1] - steps[0];
+            if (delta != 0) {
+                st->scraper_plats_sel += delta;
+                clamp_list(&st->scraper_plats_sel, &st->scraper_plats_scroll, PLATFORM_COUNT, 9);
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (a_edge || steps[2] || steps[3]) {
+            if (st->scraper_plats_sel >= 0 && st->scraper_plats_sel < PLATFORM_COUNT) {
+                st->cfg.scraper_plat_mask ^= (1u << st->scraper_plats_sel);
+                st->cfg_dirty = 1;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (y_edge) {
+            uint32_t all_mask = (1u << PLATFORM_COUNT) - 1u;
+            st->cfg.scraper_plat_mask = (st->cfg.scraper_plat_mask == all_mask) ? 0u : all_mask;
+            st->cfg_dirty = 1;
+            ultraos_audio_play(SFX_CHIME);
+            show_toast(st, st->cfg.scraper_plat_mask ? "Todas as plataformas marcadas" : "Todas desmarcadas", 1.6);
+        }
+        return;
+    }
+
+    if (st->view == VIEW_SCRAPER_RESULTS) {
+        if (b_edge) {
+            st->view = st->sgdb_return_view;
+            ultraos_audio_play(SFX_BACK);
+        } else if (y_edge) {
+            ultraos_audio_play(SFX_CONFIRM);
+            open_osk(st, OSK_SCRAPER_QUERY, VIEW_SCRAPER_RESULTS, "Buscar no SteamGridDB", st->sgdb_query, 0);
+        } else if (page_delta && st->sgdb_res_count > 0) {
+            if (page_step_list(&st->sgdb_res_sel, &st->sgdb_res_scroll, st->sgdb_res_count, 9, page_delta)) {
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if ((steps[0] || steps[1]) && st->sgdb_res_count > 0) {
+            int delta = steps[1] - steps[0];
+            if (delta != 0) {
+                st->sgdb_res_sel += delta;
+                clamp_list(&st->sgdb_res_sel, &st->sgdb_res_scroll, st->sgdb_res_count, 9);
+                ultraos_audio_play(SFX_ITEM_MOVE);
+            }
+        } else if (a_edge && st->sgdb_res_count > 0 && st->bg_kind != BG_SCRAPER_SEARCH) {
+            const sgdb_res_t *r = &st->sgdb_res[st->sgdb_res_sel];
+            ultraos_audio_play(SFX_CONFIRM);
+            scraper_begin_images(st, r->id, r->name, st->cfg.scraper_kind);
+        }
+        return;
+    }
+
+    if (st->view == VIEW_SCRAPER_IMAGES) {
+        int total = st->sgdb_img_count;
+        if (b_edge) {
+            st->view = VIEW_SCRAPER_RESULTS;
+            ultraos_audio_play(SFX_BACK);
+        } else if (l_edge) {
+            if (st->sgdb_img_game_id > 0 && st->bg_kind != BG_SCRAPER_APPLY) {
+                ultraos_audio_play(SFX_CAT_MOVE);
+                scraper_begin_images(st, st->sgdb_img_game_id, st->sgdb_img_game_name,
+                                     (st->sgdb_img_kind + 3) % 4);
+            }
+        } else if (r_edge) {
+            if (st->sgdb_img_game_id > 0 && st->bg_kind != BG_SCRAPER_APPLY) {
+                ultraos_audio_play(SFX_CAT_MOVE);
+                scraper_begin_images(st, st->sgdb_img_game_id, st->sgdb_img_game_name,
+                                     (st->sgdb_img_kind + 1) % 4);
+            }
+        } else if (total > 0) {
+            int moved = 0;
+            if (page_delta) {
+                int ns = st->sgdb_img_sel + page_delta * 8;
+                if (ns < 0) ns = 0;
+                if (ns >= total) ns = total - 1;
+                if (ns != st->sgdb_img_sel) { st->sgdb_img_sel = ns; moved = 1; }
+            } else if (steps[2] || steps[3]) {
+                int ns = st->sgdb_img_sel + (steps[3] - steps[2]);
+                if (ns < 0) ns = 0;
+                if (ns >= total) ns = total - 1;
+                if (ns != st->sgdb_img_sel) { st->sgdb_img_sel = ns; moved = 1; }
+            } else if (steps[0] || steps[1]) {
+                int ns = st->sgdb_img_sel + (steps[1] - steps[0]) * 4;
+                if (ns < 0) ns = 0;
+                if (ns >= total) ns = total - 1;
+                if (ns != st->sgdb_img_sel) { st->sgdb_img_sel = ns; moved = 1; }
+            }
+            if (moved) {
+                int sel_row = st->sgdb_img_sel / 4;
+                st->sgdb_img_row_scroll = (sel_row / 2) * 2;
+                ultraos_audio_play(SFX_ITEM_MOVE);
+                scraper_maybe_fetch_thumbs(st);
+            } else if (a_edge && st->bg_kind != BG_SCRAPER_APPLY) {
+                const sgdb_img_t *im = &st->sgdb_imgs[st->sgdb_img_sel];
+                ultraos_audio_play(SFX_CONFIRM);
+                if (st->offline_mock) {
+                    show_toast(st, "Arte aplicada com sucesso!", 2.0);
+                    st->view = st->sgdb_return_view;
+                } else {
+                    show_toast(st, "Baixando e aplicando arte...", 2.4);
+                    start_bg_task4(st, BG_SCRAPER_APPLY, "/usr/bin/ultraos-scraper", "apply",
+                                   im->full_url, st->sgdb_dest_base, im->mime);
+                }
+            }
+        }
+        return;
+    }
+
     if (st->view == VIEW_MUSIC_PLAYER) {
         if (b_edge) {
             st->view = VIEW_XMB;
@@ -4833,9 +5901,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
             snprintf(msg, sizeof(msg), "Core ativo: %s", active_core_label(p));
             show_toast(st, msg, 1.8);
         } else if (x_edge && st->rom_count > 0 && !st->rom_files[st->rom_sel].is_dir) {
-            int added = toggle_favorite(st, p->dir, st->rom_files[st->rom_sel].name);
-            ultraos_audio_play(SFX_CHIME);
-            show_toast(st, added ? "★ Adicionado aos favoritos" : "Removido dos favoritos", 1.5);
+            open_context_menu(st, 1, p_idx, st->rom_sel);
         } else if (a_edge && st->rom_count > 0) {
             const file_item_t *it = &st->rom_files[st->rom_sel];
             if (it->is_dir) {
@@ -4889,7 +5955,7 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         }
     } else if (steps[2] || steps[3]) {
         int delta = steps[3] - steps[2];
-        if (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] >= 2 && st->sel[CAT_SISTEMA] <= 6) {
+        if (st->cat == CAT_SISTEMA && st->sel[CAT_SISTEMA] >= 3 && st->sel[CAT_SISTEMA] <= 7) {
             for (int k = 0; k < steps[2]; k++) adjust_sys_item(st, st->sel[CAT_SISTEMA], -1);
             for (int k = 0; k < steps[3]; k++) adjust_sys_item(st, st->sel[CAT_SISTEMA], 1);
         } else if (st->cat == CAT_CONQUISTAS &&
@@ -4909,6 +5975,8 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
         else st->music_subpath[0] = '\0';
         scan_music_dir(st, 0);
         ultraos_audio_play(SFX_BACK);
+    } else if (x_edge && st->cat == CAT_JOGOS) {
+        open_context_menu(st, 0, st->sel[CAT_JOGOS], -1);
     } else if (x_edge && st->cat == CAT_MUSICA && st->mp_playing) {
         st->view = VIEW_MUSIC_PLAYER;
         ultraos_audio_play(SFX_CONFIRM);
@@ -5006,23 +6074,27 @@ static void process_actions(app_t *st, double now, int *ev_fds, int *do_reboot, 
                 ultraos_audio_play(SFX_CONFIRM);
                 refresh_ota_status(st);
                 st->view = VIEW_OTA;
-            } else if (s >= 2 && s <= 6) {
+            } else if (s == 2) {
+                ultraos_audio_play(SFX_CONFIRM);
+                refresh_scraper_status(st);
+                st->view = VIEW_SCRAPER;
+            } else if (s >= 3 && s <= 7) {
                 adjust_sys_item(st, s, 1);
-            } else if (s == 7) {
+            } else if (s == 8) {
                 ultraos_audio_play_demo();
                 show_toast(st, "Demo PS5 SFX enviada ao DAC", 2.0);
-            } else if (s == 8) {
+            } else if (s == 9) {
                 copy_str(st->launch_rom_name, sizeof(st->launch_rom_name), "RetroArch (Manual)");
                 st->launch_rom_path[0] = '\0';
                 st->pending_launch = 2;
-            } else if (s == 9) {
+            } else if (s == 10) {
                 ultraos_audio_play(SFX_CONFIRM);
                 st->view = VIEW_DIAG;
-            } else if (s == 10) {
-                *do_sleep = 1;
             } else if (s == 11) {
-                *do_reboot = 1;
+                *do_sleep = 1;
             } else if (s == 12) {
+                *do_reboot = 1;
+            } else if (s == 13) {
                 *do_poweroff = 1;
             }
         }
@@ -5449,7 +6521,12 @@ int main(int argc, char **argv) {
                       strcmp(argv[1], "--test-render-music-paused") == 0 ||
                       strcmp(argv[1], "--test-render-music-list") == 0 ||
                       strcmp(argv[1], "--test-render-ra") == 0 ||
-                      strcmp(argv[1], "--test-render-ra-logged") == 0)) {
+                      strcmp(argv[1], "--test-render-ra-logged") == 0 ||
+                      strcmp(argv[1], "--test-render-scraper") == 0 ||
+                      strcmp(argv[1], "--test-render-scraper-plats") == 0 ||
+                      strcmp(argv[1], "--test-render-context") == 0 ||
+                      strcmp(argv[1], "--test-render-scraper-results") == 0 ||
+                      strcmp(argv[1], "--test-render-scraper-images") == 0)) {
         st.offline_mock = 1;
         load_config(&st);
         ultraos_audio_init(1);
@@ -5465,8 +6542,92 @@ int main(int argc, char **argv) {
 
         if (strcmp(argv[1], "--test-render-sys") == 0) {
             st.cat = CAT_SISTEMA;
-            st.sel[CAT_SISTEMA] = 8; /* Abrir RetroArch */
-            st.scroll[CAT_SISTEMA] = 3;
+            st.sel[CAT_SISTEMA] = 2; /* Scraper (SteamGridDB) */
+            st.scroll[CAT_SISTEMA] = 0;
+            st.scraper_has_key = 1;
+            copy_str(st.scraper_key_hint, sizeof(st.scraper_key_hint), "****9A4F");
+        } else if (strcmp(argv[1], "--test-render-scraper") == 0) {
+            st.cat = CAT_SISTEMA;
+            st.view = VIEW_SCRAPER;
+            st.scraper_has_key = 1;
+            copy_str(st.scraper_key_hint, sizeof(st.scraper_key_hint), "****9A4F");
+            copy_str(st.scraper_state, sizeof(st.scraper_state), "BATCH");
+            copy_str(st.scraper_msg, sizeof(st.scraper_msg), "Chrono Trigger (Super Nintendo)");
+            st.scraper_progress = 62;
+            st.scraper_done = 31;
+            st.scraper_total = 50;
+            st.scraper_saved = 29;
+            st.cfg.scraper_plat_mask = 0x0017F; /* 8 consoles marcados */
+            st.scraper_sel = 2;
+        } else if (strcmp(argv[1], "--test-render-scraper-plats") == 0) {
+            st.cat = CAT_SISTEMA;
+            st.view = VIEW_SCRAPER_PLATS;
+            st.cfg.scraper_plat_mask = 0x0037D;
+            st.scraper_plats_sel = 5; /* Super Nintendo */
+            st.scraper_plats_scroll = 0;
+        } else if (strcmp(argv[1], "--test-render-context") == 0) {
+            st.cat = CAT_JOGOS;
+            int psx_idx = 0;
+            for (int i = 0; i < PLATFORM_COUNT; i++) {
+                if (strcmp(g_platforms[i].dir, "psx") == 0) { psx_idx = i; break; }
+            }
+            st.sel[CAT_JOGOS] = psx_idx;
+            st.view = VIEW_ROMS;
+            st.rom_count = 4;
+            copy_str(st.rom_files[0].name, MAX_NAME, "Classicos");
+            clean_rom_display_name(st.rom_files[0].name, 1, st.rom_files[0].display, MAX_NAME);
+            st.rom_files[0].is_dir = 1;
+            copy_str(st.rom_files[1].name, MAX_NAME, "Castlevania - Symphony of the Night (USA) (v1.2).chd");
+            clean_rom_display_name(st.rom_files[1].name, 0, st.rom_files[1].display, MAX_NAME);
+            copy_str(st.rom_files[2].name, MAX_NAME, "Final Fantasy VII (USA) [Disc 1].m3u");
+            clean_rom_display_name(st.rom_files[2].name, 0, st.rom_files[2].display, MAX_NAME);
+            copy_str(st.rom_files[3].name, MAX_NAME, "Metal Gear Solid (USA) (Rev 1) [!].zip");
+            clean_rom_display_name(st.rom_files[3].name, 0, st.rom_files[3].display, MAX_NAME);
+            st.rom_sel = 1;
+            st.scraper_has_key = 1;
+            st.ctx_return_view = VIEW_ROMS;
+            st.ctx_is_rom = 1;
+            st.ctx_plat_idx = psx_idx;
+            st.ctx_rom_idx = 1;
+            st.ctx_sel = 0;
+            st.view = VIEW_CONTEXT;
+        } else if (strcmp(argv[1], "--test-render-scraper-results") == 0) {
+            st.cat = CAT_JOGOS;
+            st.view = VIEW_SCRAPER_RESULTS;
+            st.sgdb_is_rom = 1;
+            copy_str(st.sgdb_query, sizeof(st.sgdb_query), "Castlevania Symphony of the Night");
+            st.sgdb_res_count = 4;
+            st.sgdb_res[0] = (sgdb_res_t){ 34512, 1, "1997", "Castlevania: Symphony of the Night" };
+            st.sgdb_res[1] = (sgdb_res_t){ 52180, 1, "2018", "Castlevania Requiem: Symphony of the Night" };
+            st.sgdb_res[2] = (sgdb_res_t){ 48911, 0, "2007", "Castlevania: The Dracula X Chronicles" };
+            st.sgdb_res[3] = (sgdb_res_t){ 61204, 0, "1998", "Akumajou Dracula X: Gekka no Yasoukyoku" };
+            st.sgdb_res_sel = 0;
+        } else if (strcmp(argv[1], "--test-render-scraper-images") == 0) {
+            st.cat = CAT_JOGOS;
+            st.view = VIEW_SCRAPER_IMAGES;
+            st.sgdb_img_game_id = 34512;
+            copy_str(st.sgdb_img_game_name, sizeof(st.sgdb_img_game_name), "Castlevania: Symphony of the Night");
+            st.sgdb_img_kind = 0;
+            st.sgdb_img_count = 10;
+            static const char *mock_styles[8] = {
+                "alternate", "blurred", "material", "no_logo",
+                "alternate", "white_logo", "material", "alternate"
+            };
+            static const int mock_w[8] = { 600, 600, 600, 600, 920, 600, 600, 600 };
+            static const int mock_h[8] = { 900, 900, 900, 900, 430, 900, 900, 900 };
+            for (int i = 0; i < 8; i++) {
+                st.sgdb_imgs[i].id = 90001 + i;
+                st.sgdb_imgs[i].w = mock_w[i];
+                st.sgdb_imgs[i].h = mock_h[i];
+                copy_str(st.sgdb_imgs[i].style, sizeof(st.sgdb_imgs[i].style), mock_styles[i]);
+                copy_str(st.sgdb_imgs[i].mime, sizeof(st.sgdb_imgs[i].mime), "image/png");
+            }
+            st.sgdb_imgs[8].id = 90009; st.sgdb_imgs[8].w = 600; st.sgdb_imgs[8].h = 900;
+            copy_str(st.sgdb_imgs[8].style, sizeof(st.sgdb_imgs[8].style), "alternate");
+            st.sgdb_imgs[9].id = 90010; st.sgdb_imgs[9].w = 600; st.sgdb_imgs[9].h = 900;
+            copy_str(st.sgdb_imgs[9].style, sizeof(st.sgdb_imgs[9].style), "no_logo");
+            st.sgdb_img_sel = 1;
+            st.sgdb_img_row_scroll = 0;
         } else if (strcmp(argv[1], "--test-render-music-list") == 0) {
             st.cat = CAT_MUSICA;
             st.view = VIEW_XMB;
@@ -5514,9 +6675,9 @@ int main(int argc, char **argv) {
             st.cat = CAT_SISTEMA;
             st.view = VIEW_OTA;
             copy_str(st.ota_state, sizeof(st.ota_state), "AVAILABLE");
-            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.5.2");
-            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.5.2-sd-p1.zip");
-            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.5.2");
+            copy_str(st.ota_latest, sizeof(st.ota_latest), "0.6");
+            copy_str(st.ota_asset, sizeof(st.ota_asset), "ultraos-0.6-sd-p1.zip");
+            copy_str(st.ota_msg, sizeof(st.ota_msg), "Nova versão disponível: 0.6");
             st.ota_size = 2245120L;
             st.ota_progress = 64;
             st.ota_has_backup = 1;
@@ -5640,6 +6801,9 @@ int main(int argc, char **argv) {
         poll_bg_task(&st);
         if ((st.bg_kind == BG_OTA_INSTALL || st.bg_kind == BG_OTA_LOCAL) && cur - last_ota_poll >= 0.4) {
             refresh_ota_status(&st);
+            last_ota_poll = cur;
+        } else if (st.bg_kind == BG_SCRAPER_BATCH && cur - last_ota_poll >= 0.4) {
+            refresh_scraper_status(&st);
             last_ota_poll = cur;
         }
 
